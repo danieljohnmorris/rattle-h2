@@ -18,16 +18,19 @@ def main() -> int:
         print("FAIL: .rs files found!")
         return 1
 
-    # Validate TOML & JSON manifests
-    for rel in ["Seed.toml", "Rattle.toml", "maraca.toml", "snekpm.toml",
+    seed = tomllib.loads((ROOT / "Seed.toml").read_text(encoding="utf-8"))
+    ver = seed["seed"]["version"]
+    for rel in ["Seed.toml", "Shed.toml", "Rattle.toml", "maraca.toml", "snekpm.toml",
                 "crates/core/Seed.toml", "crates/hpack/Seed.toml", "crates/h2/Seed.toml"]:
         p = ROOT / rel
         if not p.exists():
             print(f"FAIL: missing manifest {rel}")
             return 1
-        tomllib.loads(p.read_text(encoding="utf-8"))
+        d = tomllib.loads(p.read_text(encoding="utf-8"))
+        mv = d.get("seed", d.get("package", {})).get("version")
+        assert mv == ver, f"{rel} version {mv} != {ver}"
     rb = json.loads((ROOT / "rattlebell.json").read_text(encoding="utf-8"))
-    assert rb["proof"]["proved"] is True and rb["proof"]["axioms"] == []
+    assert rb["proof"]["proved"] is True and rb["proof"]["axioms"] == [] and rb["version"] == ver
 
     total = 0
     for c in CRATES:
@@ -53,7 +56,7 @@ def main() -> int:
                     print(f"FAIL: unsafe code found in {f}: {line}")
                     return 1
 
-    print(f"[ci] PASS: rattle-h2 v0.1.0 ({total} total LOC, 3 crates <= 1000, all manifests valid, 0 banned tokens)")
+    print(f"[ci] PASS: rattle-h2 v{ver} ({total} total LOC, 3 crates <= 1000, all manifests valid, 0 banned tokens)")
     return 0
 
 

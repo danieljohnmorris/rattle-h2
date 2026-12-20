@@ -1,14 +1,7 @@
-load("@rattle//bazel:defs.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "rattle_h2",
-    srcs = glob(["src/**/*.rt"]),
-    proofs = glob(["proofs/**/*.antt"]),
-    root = "src/lib.rt",
-    deps = [
-        "//crates/core:rattle_h2_core",
-        "//crates/hpack:rattle_h2_hpack",
-        "@rattle_async//crates/core:rattle_async_core",
-    ],
+    deps = ["@rattle//library/std", "//crates/core:rattle_h2_core", "//crates/hpack:rattle_h2_hpack"],
     visibility = ["//visibility:public"],
 )

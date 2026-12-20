@@ -37,8 +37,9 @@ ASYNC_CRATES = [
 
 TLS_CRATES = [
     ("rattle_tls_core", "core/src/lib.rt", ["core", "std"]),
+    ("rattle_tls_aes", "aes/src/lib.rt", ["core", "std"]),
     ("rattle_tls_crypto", "crypto/src/lib.rt", ["core", "std"]),
-    ("rattle_tls", "tls/src/lib.rt", ["core", "std", "rattle_async_core", "rattle_tls_core", "rattle_tls_crypto"]),
+    ("rattle_tls", "tls/src/lib.rt", ["core", "std", "rattle_async_core", "rattle_tls_core", "rattle_tls_aes", "rattle_tls_crypto"]),
 ]
 
 H2_CRATES = [

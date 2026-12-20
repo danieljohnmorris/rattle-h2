@@ -332,13 +332,17 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
     }
 
     #[partial] pub async fn send_response(&mut self, stream_id: u32, resp: H2Response) -> Result<(), H2Error> {
+        self.send_response_with_trailers(stream_id, resp, &[]).await
+    }
+
+    #[partial] pub async fn send_response_with_trailers(&mut self, stream_id: u32, resp: H2Response, trailers: &[HeaderField]) -> Result<(), H2Error> {
         let mut hdrs = Vec::with_capacity(resp.headers.len().saturating_add(2));
         hdrs.push(HeaderField::new(":status", &status_to_string(resp.status)));
-        hdrs.push(HeaderField::new("content-length", &usize_to_string(resp.body.len())));
+        if trailers.is_empty() { hdrs.push(HeaderField::new("content-length", &usize_to_string(resp.body.len()))); }
         let mut hi = 0usize;
         while hi < resp.headers.len() { hdrs.push(resp.headers[hi].clone()); hi = hi.saturating_add(1); }
         let block = self.hpack_enc.encode(&hdrs);
-        let hflags = FLAG_END_HEADERS | if resp.body.is_empty() { FLAG_END_STREAM } else { 0 };
+        let hflags = FLAG_END_HEADERS | if resp.body.is_empty() && trailers.is_empty() { FLAG_END_STREAM } else { 0 };
         write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, hflags, stream_id, &block))
             .await.map_err(|_| H2Error::Io)?;
 
@@ -349,7 +353,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 let rem = resp.body.len() - off;
                 let n = if rem > chunk_cap { chunk_cap } else { rem };
                 let end = off.saturating_add(n);
-                let last = end >= resp.body.len();
+                let last = end >= resp.body.len() && trailers.is_empty();
                 let cw = window_consume(self.conn_send_window, (n & 0xffff_ffff) as u32);
                 if cw.ok == 0 { return Err(H2Error::FlowControlError); }
                 self.conn_send_window = cw.next_window;
@@ -369,6 +373,11 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 }
                 off = end;
             }
+        }
+        if !trailers.is_empty() {
+            let tblock = self.hpack_enc.encode(trailers);
+            write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, &tblock))
+                .await.map_err(|_| H2Error::Io)?;
         }
         if let Some(idx) = self.find_stream_mut(stream_id) {
             if idx < self.streams.len() {

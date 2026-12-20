@@ -1,6 +1,6 @@
 [seed]
 name = "rattle_h2_hpack"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2026"
 kind = "lib"
 description = "Pure-Rattle RFC 7541 HPACK static + bounded dynamic table encoder/decoder with canonical Appendix B Huffman coding."
@@ -12,4 +12,4 @@ keywords = ["http2", "hpack", "huffman", "rfc7541", "verified"]
 rattle = "0.1.0"
 
 [dependencies]
-rattle_h2_core = "^0.1.0"
+rattle_h2_core = "^0.2.0"

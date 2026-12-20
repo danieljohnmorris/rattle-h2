@@ -2,6 +2,13 @@
 
 All notable changes to `rattle-h2` are documented in this file.
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- End-to-end encrypted HTTPS/2 wire interop (`curl --http2 --tlsv1.3 -k https://...`) negotiating TLS 1.3 (`TLS_AES_128_GCM_SHA256`) + RFC 7301 ALPN `h2` over `rattle-tls v0.2.0` + `rattle-async v0.5.0` with zero C code.
+- `H2ServerConn::send_response_with_trailers` for RFC 9113 trailing `HEADERS` frames (`END_HEADERS | END_STREAM`).
+- `Shed.toml` and standard `@rattle//bazel:rules.bzl` `BUILD.bazel` targets across all 3 crates.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

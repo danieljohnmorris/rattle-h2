@@ -27,7 +27,7 @@ maraca add rattle_h2_core   # Zero-dep AnTT-proved RFC 9113 / RFC 6455 FSM + wir
 maraca add rattle_h2_hpack  # RFC 7541 static + bounded dynamic table + canonical Huffman codec
 ```
 
-Also packaged for `rattlebell` (`rattlebell.json`), `snekpm` (`snekpm.toml`), `shed` (`Rattle.toml`), and Bazel (`MODULE.bazel` + `crates/*/BUILD.bazel`).
+Also packaged for `shedpkg.dev` (`Shed.toml`), `rattlebell` (`rattlebell.json`), `snekpm` (`snekpm.toml`), `crotalus` (`Rattle.toml`), and Bazel (`MODULE.bazel` + `crates/*/BUILD.bazel`).
 
 ---
 
@@ -65,17 +65,17 @@ fn main() -> u8 {
 }
 ```
 
-Works identically over `rattle_tls::TlsStream<AsyncTcpStream>` (HTTP/2 over TLS 1.3!) and `SimTcpStream` (`SimCluster` deterministic fault injection).
+Works identically over `rattle_tls::TlsStream<AsyncTcpStream>` (verified live with `curl --http2 --tlsv1.3 -k https://...` negotiating `TLS_AES_128_GCM_SHA256` + ALPN `h2`!) and `SimTcpStream` (`SimCluster` deterministic fault injection).
 
 ---
 
-## Architecture (`3` Crates, Every Crate `<= 1,000 LOC`)
+## Architecture (`3` Crates, `1,913` Total LOC, Every Crate `<= 1,000 LOC`)
 
 | Crate | LOC | Dependencies | Role |
 |---|---:|---|---|
-| [`crates/core`](crates/core) (`rattle_h2_core`) | 456 | **Zero** | `#![total]` AnTT-proved RFC 9113 7-state FSM, stream-ID monotonicity, window math, CVE-2023-44487 Rapid-Reset cap, HPACK bound, WebSocket frame codec |
-| [`crates/hpack`](crates/hpack) (`rattle_h2_hpack`) | 468 | `rattle_h2_core` | RFC 7541 61-entry static table, bounded dynamic table, canonical Appendix B Huffman encoder/decoder |
-| [`crates/h2`](crates/h2) (`rattle_h2`) | <= 1,000 | `rattle_async_core`, `rattle_h2_core`, `rattle_h2_hpack` | Multiplexed `H2ServerConn<S>`, `H2ClientConn<S>`, and `WebSocketStream<S>` (with pure-Rattle SHA-1 + Base64 Upgrade handshake) |
+| [`crates/core`](crates/core) (`rattle_h2_core`) | 472 | **Zero** | `#![total]` AnTT-proved RFC 9113 7-state FSM, stream-ID monotonicity, window math, CVE-2023-44487 Rapid-Reset cap, HPACK bound, WebSocket frame codec |
+| [`crates/hpack`](crates/hpack) (`rattle_h2_hpack`) | 484 | `rattle_h2_core` | RFC 7541 61-entry static table, bounded dynamic table, canonical Appendix B Huffman encoder/decoder |
+| [`crates/h2`](crates/h2) (`rattle_h2`) | 957 | `rattle_async_core`, `rattle_h2_core`, `rattle_h2_hpack` | Multiplexed `H2ServerConn<S>` (with HTTP/2 trailers), `H2ClientConn<S>`, and `WebSocketStream<S>` (with pure-Rattle SHA-1 + Base64 Upgrade handshake) |
 
 ---
 
