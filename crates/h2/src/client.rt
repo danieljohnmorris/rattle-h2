@@ -220,12 +220,12 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                         let st = stream_step(self.streams[idx].state, EV_RECV_HEADERS);
                         self.streams[idx].state = st.next_state;
                         let mut fi = 0usize;
-                        while fi < fields.len() {
+                        while fi < fields.len() && idx < self.streams.len() {
                             if fields[fi].name == ":status" { self.streams[idx].status = parse_u16_ascii(&fields[fi].value); }
                             else { self.streams[idx].headers.push(fields[fi].clone()); }
                             fi = fi.saturating_add(1);
                         }
-                        if (hdr.flags & FLAG_END_STREAM) != 0 {
+                        if (hdr.flags & FLAG_END_STREAM) != 0 && idx < self.streams.len() {
                             let done = self.streams.swap_remove(idx);
                             return Ok(Some((done.id, H2Response { status: done.status, headers: done.headers, body: done.body })));
                         }
