@@ -294,7 +294,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                     let _ = write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_PROTOCOL_ERROR)).await;
                     return Err(H2Error::ProtocolError);
                 }
-                let len32 = payload.len() as u32;
+                let len32 = (payload.len() & 0xffff_ffff) as u32;
                 let cw = window_consume(self.conn_recv_window, len32);
                 let sw = window_consume(self.streams[idx].recv_window, len32);
                 if cw.ok == 0 || sw.ok == 0 {
@@ -350,14 +350,14 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 let n = if rem > chunk_cap { chunk_cap } else { rem };
                 let end = off.saturating_add(n);
                 let last = end >= resp.body.len();
-                let cw = window_consume(self.conn_send_window, n as u32);
+                let cw = window_consume(self.conn_send_window, (n & 0xffff_ffff) as u32);
                 if cw.ok == 0 { return Err(H2Error::FlowControlError); }
                 self.conn_send_window = cw.next_window;
                 if let Some(idx) = self.find_stream_mut(stream_id) {
                     if idx < self.streams.len() {
                         let ds = stream_step(self.streams[idx].state, EV_SEND_DATA);
                         if ds.ok == 0 { return Err(H2Error::ProtocolError); }
-                        let sw = window_consume(self.streams[idx].send_window, n as u32);
+                        let sw = window_consume(self.streams[idx].send_window, (n & 0xffff_ffff) as u32);
                         if sw.ok == 0 { return Err(H2Error::FlowControlError); }
                         self.streams[idx].send_window = sw.next_window;
                     }

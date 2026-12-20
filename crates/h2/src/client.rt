@@ -124,7 +124,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 let n = if rem > chunk_cap { chunk_cap } else { rem };
                 let end = off.saturating_add(n);
                 let last = end >= body.len();
-                let cw = window_consume(self.conn_send_window, n as u32);
+                let cw = window_consume(self.conn_send_window, (n & 0xffff_ffff) as u32);
                 if cw.ok == 0 { return Err(H2Error::FlowControlError); }
                 self.conn_send_window = cw.next_window;
                 let ds = stream_step(state, EV_SEND_DATA);
@@ -234,7 +234,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 continue;
             }
             if hdr.frame_type == FRAME_DATA {
-                let len32 = payload.len() as u32;
+                let len32 = (payload.len() & 0xffff_ffff) as u32;
                 let cw = window_consume(self.conn_recv_window, len32);
                 if cw.ok == 1 {
                     self.conn_recv_window = cw.next_window;

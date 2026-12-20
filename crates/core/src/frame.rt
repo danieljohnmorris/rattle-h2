@@ -76,7 +76,7 @@ impl FrameHeader {
 }
 
 pub fn encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
-    let hdr = FrameHeader { length: payload.len() as u32, frame_type, flags, stream_id };
+    let hdr = FrameHeader { length: (payload.len() & 0x00ff_ffff) as u32, frame_type, flags, stream_id };
     let mut out = Vec::with_capacity(payload.len().saturating_add(9));
     out.extend_from_slice(&hdr.encode());
     out.extend_from_slice(payload);
