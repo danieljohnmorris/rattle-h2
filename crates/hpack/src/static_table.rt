@@ -73,6 +73,7 @@ pub fn static_entry(index: usize) -> Option<(&'static str, &'static str)> {
 }
 
 /// Find exact (index, exact_value_match) in the RFC 7541 static table.
+#[partial]
 pub fn find_static(name: &str, value: &str) -> (Option<usize>, bool) {
     let mut name_hit: Option<usize> = None;
     let mut i = 1usize;
@@ -87,7 +88,7 @@ pub fn find_static(name: &str, value: &str) -> (Option<usize>, bool) {
                 }
             }
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     (name_hit, false)
 }

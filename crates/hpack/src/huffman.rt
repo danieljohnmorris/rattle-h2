@@ -34,13 +34,14 @@ pub struct HuffDecoder {
 }
 
 impl HuffDecoder {
+    #[partial]
     pub fn new() -> HuffDecoder {
         let mut count = [0u16; 31];
         let mut sym = 0usize;
         while sym < 256 {
             let l = HUFF_LEN[sym] as usize;
-            count[l] += 1;
-            sym += 1;
+            if l < 31 { count[l] = count[l].saturating_add(1); }
+            sym = sym.saturating_add(1);
         }
         let mut first_code = [0u32; 31];
         let mut first_idx = [0u16; 31];
@@ -55,22 +56,23 @@ impl HuffDecoder {
             let mut s = 0usize;
             while s < 256 {
                 if HUFF_LEN[s] as usize == l {
-                    symbols[cur_idx as usize] = s as u8;
+                    if (cur_idx as usize) < 256 { symbols[cur_idx as usize] = s as u8; }
                     codes[s] = cur_code;
-                    cur_code += 1;
-                    cur_idx += 1;
+                    cur_code = cur_code.wrapping_add(1);
+                    cur_idx = cur_idx.saturating_add(1);
                 }
-                s += 1;
+                s = s.saturating_add(1);
             }
-            cur_code <<= 1;
-            l += 1;
+            cur_code = cur_code.wrapping_shl(1);
+            l = l.saturating_add(1);
         }
         HuffDecoder { first_code, first_idx, count, symbols, codes }
     }
 
     /// Decode RFC 7541 Huffman-encoded bytes, rejecting invalid padding (> 7 bits or non-1s) or EOS.
+    #[partial]
     pub fn decode(&self, input: &[u8]) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(input.len() * 2);
+        let mut out = Vec::with_capacity(input.len().saturating_mul(2));
         let mut acc = 0u64;
         let mut acc_bits = 0usize;
         let mut cur_code = 0u32;
@@ -79,34 +81,34 @@ impl HuffDecoder {
 
         while i < input.len() || acc_bits > 0 {
             if acc_bits == 0 {
+                if i >= input.len() { break; }
                 acc = input[i] as u64;
                 acc_bits = 8;
-                i += 1;
+                i = i.saturating_add(1);
             }
-            acc_bits -= 1;
-            let bit = ((acc >> acc_bits) & 1) as u32;
-            cur_code = (cur_code << 1) | bit;
-            cur_len += 1;
+            acc_bits = acc_bits.saturating_sub(1);
+            let bit = (acc.wrapping_shr(acc_bits as u32) & 1) as u32;
+            cur_code = cur_code.wrapping_shl(1) | bit;
+            cur_len = cur_len.saturating_add(1);
             if cur_len > 30 {
                 return None;
             }
-            if cur_len >= 5 {
+            if cur_len >= 5 && cur_len <= 30 {
                 let cnt = self.count[cur_len] as u32;
                 let fc = self.first_code[cur_len];
                 if cnt > 0 && cur_code >= fc && cur_code - fc < cnt {
-                    let idx = (self.first_idx[cur_len] as u32) + (cur_code - fc);
-                    out.push(self.symbols[idx as usize]);
+                    let idx = (self.first_idx[cur_len] as u32).wrapping_add(cur_code - fc) as usize;
+                    if idx < 256 { out.push(self.symbols[idx]); }
                     cur_code = 0;
                     cur_len = 0;
                 }
             }
         }
-        // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1-bits (prefix of EOS).
         if cur_len > 7 {
             return None;
         }
         if cur_len > 0 {
-            let expected_ones = (1u32 << cur_len) - 1;
+            let expected_ones = 1u32.wrapping_shl(cur_len as u32).wrapping_sub(1);
             if cur_code != expected_ones {
                 return None;
             }
@@ -115,6 +117,7 @@ impl HuffDecoder {
     }
 
     /// Encode raw bytes using RFC 7541 Appendix B Huffman codes.
+    #[partial]
     pub fn encode(&self, raw: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(raw.len());
         let mut acc = 0u64;
@@ -124,17 +127,17 @@ impl HuffDecoder {
             let b = raw[i] as usize;
             let len = HUFF_LEN[b] as usize;
             let code = self.codes[b] as u64;
-            acc = (acc << len) | code;
-            bits += len;
+            acc = acc.wrapping_shl(len as u32) | code;
+            bits = bits.saturating_add(len);
             while bits >= 8 {
-                bits -= 8;
-                out.push(((acc >> bits) & 0xff) as u8);
+                bits = bits.saturating_sub(8);
+                out.push((acc.wrapping_shr(bits as u32) & 0xff) as u8);
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
         if bits > 0 {
-            let pad = 8 - bits;
-            let byte = (((acc << pad) | ((1u64 << pad) - 1)) & 0xff) as u8;
+            let pad = 8usize.saturating_sub(bits);
+            let byte = ((acc.wrapping_shl(pad as u32) | 1u64.wrapping_shl(pad as u32).wrapping_sub(1)) & 0xff) as u8;
             out.push(byte);
         }
         out

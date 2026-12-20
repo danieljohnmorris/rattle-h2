@@ -41,17 +41,20 @@ pub struct H2ClientConn<S> {
     streams: Vec<ClientStream>,
 }
 
-fn parse_u16_ascii(s: &str) -> u16 {
+#[partial] fn parse_u16_ascii(s: &str) -> u16 {
     let mut v = 0u16;
-    for &b in s.as_bytes() {
+    let bs = s.as_bytes();
+    let mut i = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
         if b >= b'0' && b <= b'9' { v = v.saturating_mul(10).saturating_add((b - b'0') as u16); }
+        i = i.saturating_add(1);
     }
     v
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
-    #[partial]
-    pub async fn connect(stream: S) -> Result<H2ClientConn<S>, H2Error> {
+    #[partial] pub async fn connect(stream: S) -> Result<H2ClientConn<S>, H2Error> {
         let mut inner = Box::pin(stream);
         write_all(inner.as_mut(), H2_CLIENT_PREFACE).await.map_err(|_| H2Error::Io)?;
         let cli_settings = encode_settings(&[
@@ -75,17 +78,16 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
 
     pub fn last_goaway_error(&self) -> Option<u32> { self.last_goaway_error }
 
-    fn find_stream_mut(&mut self, id: u32) -> Option<usize> {
+    #[partial] fn find_stream_mut(&mut self, id: u32) -> Option<usize> {
         let mut i = 0usize;
         while i < self.streams.len() {
             if self.streams[i].id == id { return Some(i); }
-            i += 1;
+            i = i.saturating_add(1);
         }
         None
     }
 
-    #[partial]
-    pub async fn send_request(
+    #[partial] pub async fn send_request(
         &mut self,
         method: &str,
         path: &str,
@@ -94,17 +96,18 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
         extra: &[HeaderField],
         body: &[u8],
     ) -> Result<u32, H2Error> {
-        let next_id = if self.last_stream_id == 0 { 1 } else { self.last_stream_id + 2 };
+        let next_id = if self.last_stream_id == 0 { 1 } else { self.last_stream_id.saturating_add(2) };
         let id_step = validate_new_stream_id(self.last_stream_id, next_id, 1);
         if id_step.ok == 0 { return Err(H2Error::ProtocolError); }
         self.last_stream_id = id_step.last_id;
 
-        let mut hdrs = Vec::with_capacity(4 + extra.len());
+        let mut hdrs = Vec::with_capacity(extra.len().saturating_add(4));
         hdrs.push(HeaderField::new(":method", method));
         hdrs.push(HeaderField::new(":path", path));
         hdrs.push(HeaderField::new(":scheme", scheme));
         hdrs.push(HeaderField::new(":authority", authority));
-        for h in extra { hdrs.push(h.clone()); }
+        let mut ei = 0usize;
+        while ei < extra.len() { hdrs.push(extra[ei].clone()); ei = ei.saturating_add(1); }
         let block = self.hpack_enc.encode(&hdrs);
 
         let st1 = stream_step(S_IDLE, EV_SEND_HEADERS);
@@ -114,21 +117,24 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
             .await.map_err(|_| H2Error::Io)?;
 
         if !body.is_empty() {
-            let chunk_cap = self.peer_max_frame_size as usize;
+            let chunk_cap = if self.peer_max_frame_size > 0 { self.peer_max_frame_size as usize } else { 16_384 };
             let mut off = 0usize;
             while off < body.len() {
                 let rem = body.len() - off;
                 let n = if rem > chunk_cap { chunk_cap } else { rem };
-                let last = off + n == body.len();
+                let end = off.saturating_add(n);
+                let last = end >= body.len();
                 let cw = window_consume(self.conn_send_window, n as u32);
                 if cw.ok == 0 { return Err(H2Error::FlowControlError); }
                 self.conn_send_window = cw.next_window;
                 let ds = stream_step(state, EV_SEND_DATA);
                 if ds.ok == 0 { return Err(H2Error::ProtocolError); }
                 let dflags = if last { FLAG_END_STREAM } else { 0 };
-                write_all(self.inner.as_mut(), &encode_frame(FRAME_DATA, dflags, next_id, &body[off..off + n]))
-                    .await.map_err(|_| H2Error::Io)?;
-                off += n;
+                if end <= body.len() && off <= end {
+                    write_all(self.inner.as_mut(), &encode_frame(FRAME_DATA, dflags, next_id, &body[off..end]))
+                        .await.map_err(|_| H2Error::Io)?;
+                }
+                off = end;
             }
         }
         let es = stream_step(state, EV_SEND_END_STREAM);
@@ -139,47 +145,36 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
         Ok(next_id)
     }
 
-    #[partial]
-    pub async fn send_rst_stream(&mut self, stream_id: u32, error_code: u32) -> Result<(), H2Error> {
-        write_all(self.inner.as_mut(), &encode_rst_stream(stream_id, error_code))
-            .await.map_err(|_| H2Error::Io)
+    #[partial] pub async fn send_rst_stream(&mut self, stream_id: u32, error_code: u32) -> Result<(), H2Error> {
+        write_all(self.inner.as_mut(), &encode_rst_stream(stream_id, error_code)).await.map_err(|_| H2Error::Io)
     }
 
-    #[partial]
-    pub async fn send_goaway(&mut self) -> Result<(), H2Error> {
-        write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_NO_ERROR))
-            .await.map_err(|_| H2Error::Io)
+    #[partial] pub async fn send_goaway(&mut self) -> Result<(), H2Error> {
+        write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_NO_ERROR)).await.map_err(|_| H2Error::Io)
     }
 
-    #[partial]
-    async fn read_frame(&mut self) -> Result<Option<(FrameHeader, Vec<u8>)>, H2Error> {
+    #[partial] async fn read_frame(&mut self) -> Result<Option<(FrameHeader, Vec<u8>)>, H2Error> {
         let mut raw_hdr = [0u8; 9];
-        if read_exact(self.inner.as_mut(), &mut raw_hdr).await.is_err() {
-            return Ok(None);
-        }
+        if read_exact(self.inner.as_mut(), &mut raw_hdr).await.is_err() { return Ok(None); }
         let hdr = FrameHeader::decode(&raw_hdr);
         let mut payload = vec![0u8; hdr.length as usize];
-        if hdr.length > 0 {
-            read_exact(self.inner.as_mut(), &mut payload).await.map_err(|_| H2Error::Io)?;
-        }
+        if hdr.length > 0 { read_exact(self.inner.as_mut(), &mut payload).await.map_err(|_| H2Error::Io)?; }
         Ok(Some((hdr, payload)))
     }
 
     /// Receive the next completed `(stream_id, H2Response)` across any multiplexed open streams.
-    #[partial]
-    pub async fn recv_response(&mut self) -> Result<Option<(u32, H2Response)>, H2Error> {
+    #[partial] pub async fn recv_response(&mut self) -> Result<Option<(u32, H2Response)>, H2Error> {
         loop {
             let Some((hdr, payload)) = self.read_frame().await? else { return Ok(None); };
             if hdr.frame_type == FRAME_SETTINGS {
                 if (hdr.flags & FLAG_ACK) == 0 {
                     let mut off = 0usize;
-                    while off + 6 <= payload.len() {
+                    while off <= payload.len() && payload.len() - off >= 6 {
                         let id = ((payload[off] as u16) << 8) | (payload[off + 1] as u16);
-                        let val = parse_u32_be(&payload[off + 2..off + 6]).unwrap_or(0);
-                        if id == SETTINGS_MAX_FRAME_SIZE && is_valid_max_frame_size(val) {
-                            self.peer_max_frame_size = val;
-                        }
-                        off += 6;
+                        let end = off.saturating_add(6);
+                        let val = if end <= payload.len() { parse_u32_be(&payload[off + 2..end]).unwrap_or(0) } else { 0 };
+                        if id == SETTINGS_MAX_FRAME_SIZE && is_valid_max_frame_size(val) { self.peer_max_frame_size = val; }
+                        off = end;
                     }
                     let _ = write_all(self.inner.as_mut(), &encode_settings_ack()).await;
                 }
@@ -187,8 +182,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
             }
             if hdr.frame_type == FRAME_PING {
                 if (hdr.flags & FLAG_ACK) == 0 && payload.len() == 8 {
-                    let mut op = [0u8; 8];
-                    op.copy_from_slice(&payload[..8]);
+                    let mut op = [0u8; 8]; op.copy_from_slice(&payload[..8]);
                     write_all(self.inner.as_mut(), &encode_ping(true, op)).await.map_err(|_| H2Error::Io)?;
                 }
                 continue;
@@ -202,14 +196,12 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 continue;
             }
             if hdr.frame_type == FRAME_GOAWAY {
-                if payload.len() >= 8 {
-                    self.last_goaway_error = parse_u32_be(&payload[4..8]);
-                }
+                if payload.len() >= 8 { self.last_goaway_error = parse_u32_be(&payload[4..8]); }
                 return Ok(None);
             }
             if hdr.frame_type == FRAME_RST_STREAM {
                 if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
-                    self.streams.swap_remove(idx);
+                    if idx < self.streams.len() { self.streams.swap_remove(idx); }
                 }
                 continue;
             }
@@ -224,15 +216,19 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 }
                 let Some(fields) = self.hpack_dec.decode(&hblock) else { return Err(H2Error::HpackError); };
                 if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
-                    let st = stream_step(self.streams[idx].state, EV_RECV_HEADERS);
-                    self.streams[idx].state = st.next_state;
-                    for f in fields {
-                        if f.name == ":status" { self.streams[idx].status = parse_u16_ascii(&f.value); }
-                        else { self.streams[idx].headers.push(f); }
-                    }
-                    if (hdr.flags & FLAG_END_STREAM) != 0 {
-                        let done = self.streams.swap_remove(idx);
-                        return Ok(Some((done.id, H2Response { status: done.status, headers: done.headers, body: done.body })));
+                    if idx < self.streams.len() {
+                        let st = stream_step(self.streams[idx].state, EV_RECV_HEADERS);
+                        self.streams[idx].state = st.next_state;
+                        let mut fi = 0usize;
+                        while fi < fields.len() {
+                            if fields[fi].name == ":status" { self.streams[idx].status = parse_u16_ascii(&fields[fi].value); }
+                            else { self.streams[idx].headers.push(fields[fi].clone()); }
+                            fi = fi.saturating_add(1);
+                        }
+                        if (hdr.flags & FLAG_END_STREAM) != 0 {
+                            let done = self.streams.swap_remove(idx);
+                            return Ok(Some((done.id, H2Response { status: done.status, headers: done.headers, body: done.body })));
+                        }
                     }
                 }
                 continue;
@@ -251,13 +247,15 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                     }
                 }
                 if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
-                    let st = stream_step(self.streams[idx].state, EV_RECV_DATA);
-                    self.streams[idx].state = st.next_state;
-                    self.streams[idx].body.extend_from_slice(&payload);
-                    if (hdr.flags & FLAG_END_STREAM) != 0 {
-                        let _ = stream_step(self.streams[idx].state, EV_RECV_END_STREAM);
-                        let done = self.streams.swap_remove(idx);
-                        return Ok(Some((done.id, H2Response { status: done.status, headers: done.headers, body: done.body })));
+                    if idx < self.streams.len() {
+                        let st = stream_step(self.streams[idx].state, EV_RECV_DATA);
+                        self.streams[idx].state = st.next_state;
+                        self.streams[idx].body.extend_from_slice(&payload);
+                        if (hdr.flags & FLAG_END_STREAM) != 0 {
+                            let _ = stream_step(self.streams[idx].state, EV_RECV_END_STREAM);
+                            let done = self.streams.swap_remove(idx);
+                            return Ok(Some((done.id, H2Response { status: done.status, headers: done.headers, body: done.body })));
+                        }
                     }
                 }
             }

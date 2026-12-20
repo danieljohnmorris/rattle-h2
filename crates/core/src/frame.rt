@@ -77,18 +77,22 @@ impl FrameHeader {
 
 pub fn encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
     let hdr = FrameHeader { length: payload.len() as u32, frame_type, flags, stream_id };
-    let mut out = Vec::with_capacity(9 + payload.len());
+    let mut out = Vec::with_capacity(payload.len().saturating_add(9));
     out.extend_from_slice(&hdr.encode());
     out.extend_from_slice(payload);
     out
 }
 
+#[partial]
 pub fn encode_settings(pairs: &[(u16, u32)]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(pairs.len() * 6);
-    for &(id, val) in pairs {
+    let mut payload = Vec::with_capacity(pairs.len().saturating_mul(6));
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let (id, val) = pairs[i];
         payload.push((id >> 8) as u8);
         payload.push((id & 0xff) as u8);
         payload.extend_from_slice(&val.to_be_bytes());
+        i = i.saturating_add(1);
     }
     encode_frame(FRAME_SETTINGS, 0, 0, &payload)
 }
@@ -127,13 +131,14 @@ pub fn is_valid_max_frame_size(sz: u32) -> bool {
 }
 
 /// Encode an RFC 6455 WebSocket frame (masked when `mask_key` is `Some`).
+#[partial]
 pub fn encode_ws_frame(opcode: u8, fin: bool, payload: &[u8], mask_key: Option<[u8; 4]>) -> Option<Vec<u8>> {
     let fin_u8 = if fin { 1u8 } else { 0u8 };
     let masked_u8 = if mask_key.is_some() { 1u8 } else { 0u8 };
     if ws_validate_frame(opcode, fin_u8, payload.len() as u64, masked_u8, 0) == 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(14 + payload.len());
+    let mut out = Vec::with_capacity(payload.len().saturating_add(14));
     out.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0f));
     let mask_bit = if mask_key.is_some() { 0x80u8 } else { 0u8 };
     let len = payload.len();
@@ -150,9 +155,9 @@ pub fn encode_ws_frame(opcode: u8, fin: bool, payload: &[u8], mask_key: Option<[
     if let Some(k) = mask_key {
         out.extend_from_slice(&k);
         let mut i = 0usize;
-        while i < len {
+        while i < len && i < payload.len() {
             out.push(payload[i] ^ k[i & 3]);
-            i += 1;
+            i = i.saturating_add(1);
         }
     } else {
         out.extend_from_slice(payload);
@@ -169,6 +174,7 @@ pub struct WsFrame {
 }
 
 /// Decode one WebSocket frame from `buf`, returning `(WsFrame, bytes_consumed)`.
+#[partial]
 pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usize)> {
     if buf.len() < 2 { return None; }
     let fin = (buf[0] & 0x80) != 0;
@@ -181,13 +187,17 @@ pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usiz
     } else if len7 == 126 {
         if buf.len() < 4 { return None; }
         pos = 4;
-        (((buf[2] as u64) << 8) | (buf[3] as u64))
+        ((buf[2] as u64) << 8) | (buf[3] as u64)
     } else {
         if buf.len() < 10 { return None; }
         pos = 10;
         let mut v = 0u64;
         let mut i = 0usize;
-        while i < 8 { v = (v << 8) | (buf[2 + i] as u64); i += 1; }
+        while i < 8 {
+            let bi = 2usize.saturating_add(i);
+            if bi < buf.len() { v = (v << 8) | (buf[bi] as u64); }
+            i = i.saturating_add(1);
+        }
         v
     };
     if ws_validate_frame(
@@ -201,19 +211,25 @@ pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usiz
     }
     let mask_bytes = if masked { 4usize } else { 0usize };
     if payload_len > 16_777_216 { return None; }
-    let total = pos + mask_bytes + (payload_len as usize);
+    let plen = payload_len as usize;
+    let total = pos.saturating_add(mask_bytes).saturating_add(plen);
     if buf.len() < total { return None; }
-    let mut payload = Vec::with_capacity(payload_len as usize);
+    let mut payload = Vec::with_capacity(plen);
     if masked {
+        if pos.saturating_add(4) > buf.len() { return None; }
         let key = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
-        let start = pos + 4;
+        let start = pos.saturating_add(4);
         let mut i = 0usize;
-        while i < payload_len as usize {
-            payload.push(buf[start + i] ^ key[i & 3]);
-            i += 1;
+        while i < plen {
+            let bi = start.saturating_add(i);
+            if bi < buf.len() { payload.push(buf[bi] ^ key[i & 3]); }
+            i = i.saturating_add(1);
         }
     } else {
-        payload.extend_from_slice(&buf[pos..pos + (payload_len as usize)]);
+        let end = pos.saturating_add(plen);
+        if end <= buf.len() && pos <= end {
+            payload.extend_from_slice(&buf[pos..end]);
+        }
     }
     Some((WsFrame { fin, opcode, masked, payload }, total))
 }
