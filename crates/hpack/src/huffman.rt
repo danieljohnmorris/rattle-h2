@@ -1,0 +1,142 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Canonical RFC 7541 Appendix B Huffman encoder & decoder (100% pure Rattle, zero `unsafe`).
+
+/// Exact RFC 7541 Appendix B bit lengths for symbols 0..256 (verified: Kraft sum + 2^-30 = 1).
+const HUFF_LEN: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+     6, 10, 10, 12, 13,  6,  8, 11, 10, 10,  8, 11,  8,  6,  6,  6,
+     5,  5,  5,  6,  6,  6,  6,  6,  6,  6,  7,  8, 15,  6, 12, 10,
+    13,  6,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,
+     7,  7,  7,  7,  7,  7,  7,  7,  8,  7,  8, 13, 19, 13, 14,  6,
+    15,  5,  6,  5,  6,  5,  6,  6,  6,  5,  7,  7,  6,  6,  6,  5,
+     6,  7,  6,  5,  5,  6,  7,  7,  7,  7,  7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+/// Precomputed canonical decode tables for bit lengths 5..=30.
+#[derive(Clone, Drop)]
+pub struct HuffDecoder {
+    first_code: [u32; 31],
+    first_idx: [u16; 31],
+    count: [u16; 31],
+    symbols: [u8; 256],
+    codes: [u32; 256],
+}
+
+impl HuffDecoder {
+    pub fn new() -> HuffDecoder {
+        let mut count = [0u16; 31];
+        let mut sym = 0usize;
+        while sym < 256 {
+            let l = HUFF_LEN[sym] as usize;
+            count[l] += 1;
+            sym += 1;
+        }
+        let mut first_code = [0u32; 31];
+        let mut first_idx = [0u16; 31];
+        let mut symbols = [0u8; 256];
+        let mut codes = [0u32; 256];
+        let mut cur_code = 0u32;
+        let mut cur_idx = 0u16;
+        let mut l = 5usize;
+        while l <= 30 {
+            first_code[l] = cur_code;
+            first_idx[l] = cur_idx;
+            let mut s = 0usize;
+            while s < 256 {
+                if HUFF_LEN[s] as usize == l {
+                    symbols[cur_idx as usize] = s as u8;
+                    codes[s] = cur_code;
+                    cur_code += 1;
+                    cur_idx += 1;
+                }
+                s += 1;
+            }
+            cur_code <<= 1;
+            l += 1;
+        }
+        HuffDecoder { first_code, first_idx, count, symbols, codes }
+    }
+
+    /// Decode RFC 7541 Huffman-encoded bytes, rejecting invalid padding (> 7 bits or non-1s) or EOS.
+    pub fn decode(&self, input: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(input.len() * 2);
+        let mut acc = 0u64;
+        let mut acc_bits = 0usize;
+        let mut cur_code = 0u32;
+        let mut cur_len = 0usize;
+        let mut i = 0usize;
+
+        while i < input.len() || acc_bits > 0 {
+            if acc_bits == 0 {
+                acc = input[i] as u64;
+                acc_bits = 8;
+                i += 1;
+            }
+            acc_bits -= 1;
+            let bit = ((acc >> acc_bits) & 1) as u32;
+            cur_code = (cur_code << 1) | bit;
+            cur_len += 1;
+            if cur_len > 30 {
+                return None;
+            }
+            if cur_len >= 5 {
+                let cnt = self.count[cur_len] as u32;
+                let fc = self.first_code[cur_len];
+                if cnt > 0 && cur_code >= fc && cur_code - fc < cnt {
+                    let idx = (self.first_idx[cur_len] as u32) + (cur_code - fc);
+                    out.push(self.symbols[idx as usize]);
+                    cur_code = 0;
+                    cur_len = 0;
+                }
+            }
+        }
+        // RFC 7541 §5.2: trailing padding must be <= 7 bits and all 1-bits (prefix of EOS).
+        if cur_len > 7 {
+            return None;
+        }
+        if cur_len > 0 {
+            let expected_ones = (1u32 << cur_len) - 1;
+            if cur_code != expected_ones {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    /// Encode raw bytes using RFC 7541 Appendix B Huffman codes.
+    pub fn encode(&self, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut acc = 0u64;
+        let mut bits = 0usize;
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i] as usize;
+            let len = HUFF_LEN[b] as usize;
+            let code = self.codes[b] as u64;
+            acc = (acc << len) | code;
+            bits += len;
+            while bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xff) as u8);
+            }
+            i += 1;
+        }
+        if bits > 0 {
+            let pad = 8 - bits;
+            let byte = (((acc << pad) | ((1u64 << pad) - 1)) & 0xff) as u8;
+            out.push(byte);
+        }
+        out
+    }
+}

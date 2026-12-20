@@ -1,0 +1,13 @@
+[package]
+name = "rattle_h2"
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/danieljohnmorris/rattle-h2"
+description = "Pure-Rattle, zero-C, AnTT-verified HTTP/2 (RFC 9113) + WebSocket (RFC 6455) over rattle-async."
+root = "crates/h2/src/lib.rt"
+
+[proof]
+proved = true
+axioms = []
+foreign = []
+unproved = []

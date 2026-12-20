@@ -1,0 +1,233 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_h2_hpack` — Pure-Rattle RFC 7541 HPACK static + bounded dynamic table encoder/decoder
+//! with canonical Appendix B Huffman coding. Calls AnTT-proved `hpack_table_account` directly.
+
+pub mod huffman;
+pub mod static_table;
+
+use huffman::HuffDecoder;
+use rattle_h2_core::fsm::hpack_table_account;
+use std::collections::VecDeque;
+use static_table::{STATIC_TABLE_LEN, find_static, static_entry};
+
+pub const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct HeaderField {
+    pub name: String,
+    pub value: String,
+}
+
+impl HeaderField {
+    pub fn new(name: &str, value: &str) -> HeaderField {
+        HeaderField { name: String::from(name), value: String::from(value) }
+    }
+
+    /// RFC 7541 §4.1 entry size: name octets + value octets + 32 overhead bytes.
+    pub fn entry_size(&self) -> usize {
+        self.name.len() + self.value.len() + 32
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct DynamicTable {
+    entries: VecDeque<HeaderField>,
+    size: usize,
+    max_size: usize,
+}
+
+impl DynamicTable {
+    pub fn new(max_size: usize) -> DynamicTable {
+        DynamicTable { entries: VecDeque::new(), size: 0, max_size }
+    }
+
+    pub fn size(&self) -> usize { self.size }
+    pub fn max_size(&self) -> usize { self.max_size }
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    pub fn set_max_size(&mut self, new_max: usize) {
+        self.max_size = new_max;
+        self.evict_to_fit(0);
+    }
+
+    fn evict_to_fit(&mut self, incoming: usize) {
+        while self.size + incoming > self.max_size {
+            if let Some(old) = self.entries.pop_back() {
+                self.size = self.size.saturating_sub(old.entry_size());
+            } else {
+                self.size = 0;
+                break;
+            }
+        }
+    }
+
+    pub fn insert(&mut self, field: HeaderField) {
+        let esz = field.entry_size();
+        // Consult AnTT-proved `hpack_table_account` law directly!
+        let step = hpack_table_account(self.size as u32, esz as u32, self.max_size as u32);
+        if step.evicted_all == 1 {
+            self.entries.clear();
+            self.size = 0;
+            return;
+        }
+        self.evict_to_fit(esz);
+        self.size += esz;
+        self.entries.push_front(field);
+    }
+
+    pub fn get(&self, dyn_index_zero_based: usize) -> Option<&HeaderField> {
+        self.entries.get(dyn_index_zero_based)
+    }
+}
+
+/// Encode an RFC 7541 §5.1 integer with an N-bit prefix (`prefix_bits` in 1..=8).
+pub fn encode_int(out: &mut Vec<u8>, first_mask: u8, prefix_bits: u8, mut val: usize) {
+    let max_prefix = (1usize << prefix_bits) - 1;
+    if val < max_prefix {
+        out.push(first_mask | (val as u8));
+        return;
+    }
+    out.push(first_mask | (max_prefix as u8));
+    val -= max_prefix;
+    while val >= 128 {
+        out.push(((val & 0x7f) as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+/// Decode an RFC 7541 §5.1 integer starting at `buf[*pos]`.
+pub fn decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize> {
+    if *pos >= buf.len() { return None; }
+    let max_prefix = (1usize << prefix_bits) - 1;
+    let first = (buf[*pos] as usize) & max_prefix;
+    *pos += 1;
+    if first < max_prefix {
+        return Some(first);
+    }
+    let mut val = max_prefix;
+    let mut shift = 0usize;
+    loop {
+        if *pos >= buf.len() || shift > 28 { return None; }
+        let b = buf[*pos] as usize;
+        *pos += 1;
+        val += (b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+}
+
+/// Stateful RFC 7541 HPACK encoder & decoder (supports static, dynamic, literal, and Huffman).
+#[derive(Clone, Drop)]
+pub struct HpackCodec {
+    pub dyn_table: DynamicTable,
+    huff: HuffDecoder,
+}
+
+impl HpackCodec {
+    pub fn new(max_table_size: usize) -> HpackCodec {
+        HpackCodec { dyn_table: DynamicTable::new(max_table_size), huff: HuffDecoder::new() }
+    }
+
+    fn lookup_index(&self, idx: usize) -> Option<(String, String)> {
+        if idx == 0 { return None; }
+        if idx <= STATIC_TABLE_LEN {
+            let (n, v) = static_entry(idx)?;
+            return Some((String::from(n), String::from(v)));
+        }
+        let f = self.dyn_table.get(idx - STATIC_TABLE_LEN - 1)?;
+        Some((f.name.clone(), f.value.clone()))
+    }
+
+    fn decode_string(&self, buf: &[u8], pos: &mut usize) -> Option<String> {
+        if *pos >= buf.len() { return None; }
+        let is_huff = (buf[*pos] & 0x80) != 0;
+        let len = decode_int(buf, pos, 7)?;
+        if *pos + len > buf.len() { return None; }
+        let slice = &buf[*pos..*pos + len];
+        *pos += len;
+        let bytes = if is_huff {
+            self.huff.decode(slice)?
+        } else {
+            let mut v = Vec::with_capacity(slice.len());
+            v.extend_from_slice(slice);
+            v
+        };
+        String::from_utf8(bytes).ok()
+    }
+
+    fn encode_string(&self, out: &mut Vec<u8>, s: &str, use_huff: bool) {
+        let raw = s.as_bytes();
+        if use_huff {
+            let enc = self.huff.encode(raw);
+            if enc.len() < raw.len() {
+                encode_int(out, 0x80, 7, enc.len());
+                out.extend_from_slice(&enc);
+                return;
+            }
+        }
+        encode_int(out, 0x00, 7, raw.len());
+        out.extend_from_slice(raw);
+    }
+
+    /// Encode a header block using static table hits and literal headers.
+    pub fn encode(&mut self, headers: &[HeaderField]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for h in headers {
+            let (idx_opt, exact) = find_static(h.name.as_str(), h.value.as_str());
+            if let Some(idx) = idx_opt {
+                if exact {
+                    encode_int(&mut out, 0x80, 7, idx);
+                    continue;
+                }
+                // Literal without indexing, indexed name (4-bit prefix, 0x00)
+                encode_int(&mut out, 0x00, 4, idx);
+                self.encode_string(&mut out, h.value.as_str(), false);
+            } else {
+                out.push(0x00);
+                self.encode_string(&mut out, h.name.as_str(), false);
+                self.encode_string(&mut out, h.value.as_str(), false);
+            }
+        }
+        out
+    }
+
+    /// Decode an RFC 7541 header block fragment (handles indexed, incremental, never-indexed,
+    /// without-indexing, dynamic table size updates, and Huffman strings).
+    pub fn decode(&mut self, buf: &[u8]) -> Option<Vec<HeaderField>> {
+        let mut headers = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let b = buf[pos];
+            if (b & 0x80) != 0 {
+                // §6.1 Indexed Header Field
+                let idx = decode_int(buf, &mut pos, 7)?;
+                let (name, value) = self.lookup_index(idx)?;
+                headers.push(HeaderField { name, value });
+            } else if (b & 0xc0) == 0x40 {
+                // §6.2.1 Literal Header Field with Incremental Indexing
+                let idx = decode_int(buf, &mut pos, 6)?;
+                let name = if idx == 0 { self.decode_string(buf, &mut pos)? } else { self.lookup_index(idx)?.0 };
+                let value = self.decode_string(buf, &mut pos)?;
+                let field = HeaderField { name, value };
+                self.dyn_table.insert(field.clone());
+                headers.push(field);
+            } else if (b & 0xe0) == 0x20 {
+                // §6.3 Dynamic Table Size Update
+                let new_sz = decode_int(buf, &mut pos, 5)?;
+                self.dyn_table.set_max_size(new_sz);
+            } else {
+                // §6.2.2 / §6.2.3 Literal Header Field without / never indexing
+                let idx = decode_int(buf, &mut pos, 4)?;
+                let name = if idx == 0 { self.decode_string(buf, &mut pos)? } else { self.lookup_index(idx)?.0 };
+                let value = self.decode_string(buf, &mut pos)?;
+                headers.push(HeaderField { name, value });
+            }
+        }
+        Some(headers)
+    }
+}

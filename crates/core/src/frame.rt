@@ -1,0 +1,219 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Zero-`unsafe` RFC 9113 HTTP/2 frame codec and RFC 6455 WebSocket frame codec.
+
+use crate::fsm::{MAX_ALLOWED_FRAME_SIZE, ws_validate_frame};
+
+pub const H2_CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+// RFC 9113 §6 Frame Types
+pub const FRAME_DATA: u8 = 0x0;
+pub const FRAME_HEADERS: u8 = 0x1;
+pub const FRAME_PRIORITY: u8 = 0x2;
+pub const FRAME_RST_STREAM: u8 = 0x3;
+pub const FRAME_SETTINGS: u8 = 0x4;
+pub const FRAME_PUSH_PROMISE: u8 = 0x5;
+pub const FRAME_PING: u8 = 0x6;
+pub const FRAME_GOAWAY: u8 = 0x7;
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8;
+pub const FRAME_CONTINUATION: u8 = 0x9;
+
+// Frame flags
+pub const FLAG_END_STREAM: u8 = 0x1;
+pub const FLAG_ACK: u8 = 0x1;
+pub const FLAG_END_HEADERS: u8 = 0x4;
+pub const FLAG_PADDED: u8 = 0x8;
+pub const FLAG_PRIORITY: u8 = 0x20;
+
+// SETTINGS identifiers
+pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 0x1;
+pub const SETTINGS_ENABLE_PUSH: u16 = 0x2;
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x3;
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
+
+// RFC 6455 WebSocket opcodes
+pub const WS_OP_CONT: u8 = 0x0;
+pub const WS_OP_TEXT: u8 = 0x1;
+pub const WS_OP_BINARY: u8 = 0x2;
+pub const WS_OP_CLOSE: u8 = 0x8;
+pub const WS_OP_PING: u8 = 0x9;
+pub const WS_OP_PONG: u8 = 0xa;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub length: u32,
+    pub frame_type: u8,
+    pub flags: u8,
+    pub stream_id: u32,
+}
+
+impl FrameHeader {
+    pub fn encode(&self) -> [u8; 9] {
+        let sid = self.stream_id & 0x7fff_ffff;
+        [
+            ((self.length >> 16) & 0xff) as u8,
+            ((self.length >> 8) & 0xff) as u8,
+            (self.length & 0xff) as u8,
+            self.frame_type,
+            self.flags,
+            ((sid >> 24) & 0x7f) as u8,
+            ((sid >> 16) & 0xff) as u8,
+            ((sid >> 8) & 0xff) as u8,
+            (sid & 0xff) as u8,
+        ]
+    }
+
+    pub fn decode(raw: &[u8; 9]) -> FrameHeader {
+        let length = ((raw[0] as u32) << 16) | ((raw[1] as u32) << 8) | (raw[2] as u32);
+        let stream_id = (((raw[5] & 0x7f) as u32) << 24)
+            | ((raw[6] as u32) << 16)
+            | ((raw[7] as u32) << 8)
+            | (raw[8] as u32);
+        FrameHeader { length, frame_type: raw[3], flags: raw[4], stream_id }
+    }
+}
+
+pub fn encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let hdr = FrameHeader { length: payload.len() as u32, frame_type, flags, stream_id };
+    let mut out = Vec::with_capacity(9 + payload.len());
+    out.extend_from_slice(&hdr.encode());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn encode_settings(pairs: &[(u16, u32)]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(pairs.len() * 6);
+    for &(id, val) in pairs {
+        payload.push((id >> 8) as u8);
+        payload.push((id & 0xff) as u8);
+        payload.extend_from_slice(&val.to_be_bytes());
+    }
+    encode_frame(FRAME_SETTINGS, 0, 0, &payload)
+}
+
+pub fn encode_settings_ack() -> Vec<u8> {
+    encode_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[])
+}
+
+pub fn encode_window_update(stream_id: u32, increment: u32) -> Vec<u8> {
+    let inc = increment & 0x7fff_ffff;
+    encode_frame(FRAME_WINDOW_UPDATE, 0, stream_id, &inc.to_be_bytes())
+}
+
+pub fn encode_rst_stream(stream_id: u32, error_code: u32) -> Vec<u8> {
+    encode_frame(FRAME_RST_STREAM, 0, stream_id, &error_code.to_be_bytes())
+}
+
+pub fn encode_goaway(last_stream_id: u32, error_code: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(8);
+    p.extend_from_slice(&(last_stream_id & 0x7fff_ffff).to_be_bytes());
+    p.extend_from_slice(&error_code.to_be_bytes());
+    encode_frame(FRAME_GOAWAY, 0, 0, &p)
+}
+
+pub fn encode_ping(ack: bool, opaque: [u8; 8]) -> Vec<u8> {
+    encode_frame(FRAME_PING, if ack { FLAG_ACK } else { 0 }, 0, &opaque)
+}
+
+pub fn parse_u32_be(b: &[u8]) -> Option<u32> {
+    if b.len() < 4 { return None; }
+    Some(((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32))
+}
+
+pub fn is_valid_max_frame_size(sz: u32) -> bool {
+    sz >= 16_384 && sz <= MAX_ALLOWED_FRAME_SIZE
+}
+
+/// Encode an RFC 6455 WebSocket frame (masked when `mask_key` is `Some`).
+pub fn encode_ws_frame(opcode: u8, fin: bool, payload: &[u8], mask_key: Option<[u8; 4]>) -> Option<Vec<u8>> {
+    let fin_u8 = if fin { 1u8 } else { 0u8 };
+    let masked_u8 = if mask_key.is_some() { 1u8 } else { 0u8 };
+    if ws_validate_frame(opcode, fin_u8, payload.len() as u64, masked_u8, 0) == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(14 + payload.len());
+    out.push((if fin { 0x80 } else { 0 }) | (opcode & 0x0f));
+    let mask_bit = if mask_key.is_some() { 0x80u8 } else { 0u8 };
+    let len = payload.len();
+    if len <= 125 {
+        out.push(mask_bit | (len as u8));
+    } else if len <= 65_535 {
+        out.push(mask_bit | 126);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+    } else {
+        out.push(mask_bit | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    if let Some(k) = mask_key {
+        out.extend_from_slice(&k);
+        let mut i = 0usize;
+        while i < len {
+            out.push(payload[i] ^ k[i & 3]);
+            i += 1;
+        }
+    } else {
+        out.extend_from_slice(payload);
+    }
+    Some(out)
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct WsFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub masked: bool,
+    pub payload: Vec<u8>,
+}
+
+/// Decode one WebSocket frame from `buf`, returning `(WsFrame, bytes_consumed)`.
+pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usize)> {
+    if buf.len() < 2 { return None; }
+    let fin = (buf[0] & 0x80) != 0;
+    let opcode = buf[0] & 0x0f;
+    let masked = (buf[1] & 0x80) != 0;
+    let len7 = (buf[1] & 0x7f) as u64;
+    let mut pos = 2usize;
+    let payload_len: u64 = if len7 <= 125 {
+        len7
+    } else if len7 == 126 {
+        if buf.len() < 4 { return None; }
+        pos = 4;
+        (((buf[2] as u64) << 8) | (buf[3] as u64))
+    } else {
+        if buf.len() < 10 { return None; }
+        pos = 10;
+        let mut v = 0u64;
+        let mut i = 0usize;
+        while i < 8 { v = (v << 8) | (buf[2 + i] as u64); i += 1; }
+        v
+    };
+    if ws_validate_frame(
+        opcode,
+        if fin { 1 } else { 0 },
+        payload_len,
+        if masked { 1 } else { 0 },
+        if expect_masked { 1 } else { 0 },
+    ) == 0 {
+        return None;
+    }
+    let mask_bytes = if masked { 4usize } else { 0usize };
+    if payload_len > 16_777_216 { return None; }
+    let total = pos + mask_bytes + (payload_len as usize);
+    if buf.len() < total { return None; }
+    let mut payload = Vec::with_capacity(payload_len as usize);
+    if masked {
+        let key = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        let start = pos + 4;
+        let mut i = 0usize;
+        while i < payload_len as usize {
+            payload.push(buf[start + i] ^ key[i & 3]);
+            i += 1;
+        }
+    } else {
+        payload.extend_from_slice(&buf[pos..pos + (payload_len as usize)]);
+    }
+    Some((WsFrame { fin, opcode, masked, payload }, total))
+}

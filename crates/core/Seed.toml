@@ -1,0 +1,14 @@
+[seed]
+name = "rattle_h2_core"
+version = "0.1.0"
+edition = "2026"
+kind = "lib"
+description = "Zero-dependency, AnTT-proved RFC 9113 HTTP/2 FSM, CVE-2023-44487 Rapid-Reset cap, flow-control windows, and RFC 6455 WebSocket framing."
+license = "Apache-2.0"
+repository = "https://github.com/danieljohnmorris/rattle-h2"
+keywords = ["http2", "h2", "websocket", "rfc9113", "antt", "verified"]
+
+[toolchain]
+rattle = "0.1.0"
+
+[dependencies]

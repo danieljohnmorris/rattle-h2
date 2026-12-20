@@ -1,0 +1,280 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standalone `#![total]` AnTT formal verification kernel for `rattle_h2_core`
+//! (`0 axioms`, `0 holes`), guarded by 6 automated negative mutation tests:
+//!   1. `illegal-closed-to-open`      (S_CLOSED can never be reopened)
+//!   2. `window-overflow-2p31`        (WINDOW_UPDATE never exceeds 2^31 - 1)
+//!   3. `rapid-reset-uncapped`        (CVE-2023-44487 reset cap forces GOAWAY)
+//!   4. `hpack-table-overflow`        (HPACK dynamic table size never exceeds max_size)
+//!   5. `stream-id-regression`        (new stream ID strictly exceeds last_id and matches parity)
+//!   6. `ws-oversized-control-frame`  (RFC 6455 control frames strictly <= 125 B and FIN=1)
+
+#![total]
+
+const S_IDLE: u8 = 0;
+const S_RESERVED_LOCAL: u8 = 1;
+const S_RESERVED_REMOTE: u8 = 2;
+const S_OPEN: u8 = 3;
+const S_HALF_CLOSED_LOCAL: u8 = 4;
+const S_HALF_CLOSED_REMOTE: u8 = 5;
+const S_CLOSED: u8 = 6;
+
+const EV_SEND_HEADERS: u8 = 0;
+const EV_RECV_HEADERS: u8 = 1;
+const EV_SEND_END_STREAM: u8 = 2;
+const EV_RECV_END_STREAM: u8 = 3;
+const EV_SEND_RST: u8 = 4;
+const EV_RECV_RST: u8 = 5;
+const EV_SEND_DATA: u8 = 6;
+const EV_RECV_DATA: u8 = 7;
+
+const MAX_STREAM_ID: u32 = 2_147_483_647;
+const MAX_WINDOW: u32 = 2_147_483_647;
+const WS_MAX_CONTROL_PAYLOAD: u64 = 125;
+
+struct StreamStep {
+    next_state: u8,
+    ok: u8,
+}
+
+struct StreamIdStep {
+    last_id: u32,
+    ok: u8,
+}
+
+struct WindowStep {
+    next_window: u32,
+    ok: u8,
+}
+
+struct ResetBudgetStep {
+    next_resets: u32,
+    goaway: u8,
+    ok: u8,
+}
+
+struct HpackTableStep {
+    next_size: u32,
+    evicted_all: u8,
+}
+
+/// Law 1: RFC 9113 stream FSM — `S_CLOSED` is strictly absorbing; half-closed directions enforced.
+fn stream_step(state: u8, event: u8) -> StreamStep
+    requires { state ≤ 6 × event ≤ 7 }
+    ensures valid_state { result.next_state ≤ 6 }
+    ensures closed_terminal { (state ≡ 6) → (result.next_state ≡ 6 × result.ok ≡ 0) }
+    ensures half_closed_local_no_send_data { (state ≡ 4 × event ≡ 6) → (result.ok ≡ 0) }
+    ensures half_closed_remote_no_recv_data { (state ≡ 5 × event ≡ 7) → (result.ok ≡ 0) }
+    ensures rst_closes { ((event ≡ 4 ⊎ event ≡ 5) × state < 6) → (result.next_state ≡ 6) }
+    ensures idle_opens { (state ≡ 0 × (event ≡ 0 ⊎ event ≡ 1)) → (result.next_state ≡ 3 × result.ok ≡ 1) }
+    ensures open_recv_es { (state ≡ 3 × event ≡ 3) → (result.next_state ≡ 5 × result.ok ≡ 1) }
+    ensures hcr_send_es { (state ≡ 5 × event ≡ 2) → (result.next_state ≡ 6 × result.ok ≡ 1) }
+{
+    if state == S_CLOSED {
+        // MUTATION_TARGET_CLOSED_REOPEN
+        return StreamStep { next_state: S_CLOSED, ok: 0 };
+    }
+    if event == EV_SEND_RST || event == EV_RECV_RST {
+        if state == S_IDLE {
+            return StreamStep { next_state: S_CLOSED, ok: 0 };
+        }
+        return StreamStep { next_state: S_CLOSED, ok: 1 };
+    }
+    if state == S_IDLE {
+        if event == EV_SEND_HEADERS || event == EV_RECV_HEADERS {
+            return StreamStep { next_state: S_OPEN, ok: 1 };
+        }
+        return StreamStep { next_state: S_CLOSED, ok: 0 };
+    }
+    if state == S_RESERVED_LOCAL {
+        if event == EV_SEND_HEADERS {
+            return StreamStep { next_state: S_HALF_CLOSED_REMOTE, ok: 1 };
+        }
+        return StreamStep { next_state: S_CLOSED, ok: 0 };
+    }
+    if state == S_RESERVED_REMOTE {
+        if event == EV_RECV_HEADERS {
+            return StreamStep { next_state: S_HALF_CLOSED_LOCAL, ok: 1 };
+        }
+        return StreamStep { next_state: S_CLOSED, ok: 0 };
+    }
+    if state == S_OPEN {
+        if event == EV_SEND_DATA || event == EV_RECV_DATA
+            || event == EV_SEND_HEADERS || event == EV_RECV_HEADERS
+        {
+            return StreamStep { next_state: S_OPEN, ok: 1 };
+        }
+        if event == EV_SEND_END_STREAM {
+            return StreamStep { next_state: S_HALF_CLOSED_LOCAL, ok: 1 };
+        }
+        if event == EV_RECV_END_STREAM {
+            return StreamStep { next_state: S_HALF_CLOSED_REMOTE, ok: 1 };
+        }
+        return StreamStep { next_state: S_CLOSED, ok: 0 };
+    }
+    if state == S_HALF_CLOSED_LOCAL {
+        if event == EV_RECV_DATA || event == EV_RECV_HEADERS {
+            return StreamStep { next_state: S_HALF_CLOSED_LOCAL, ok: 1 };
+        }
+        if event == EV_RECV_END_STREAM {
+            return StreamStep { next_state: S_CLOSED, ok: 1 };
+        }
+        return StreamStep { next_state: S_CLOSED, ok: 0 };
+    }
+    if event == EV_SEND_DATA || event == EV_SEND_HEADERS {
+        return StreamStep { next_state: S_HALF_CLOSED_REMOTE, ok: 1 };
+    }
+    if event == EV_SEND_END_STREAM {
+        return StreamStep { next_state: S_CLOSED, ok: 1 };
+    }
+    StreamStep { next_state: S_CLOSED, ok: 0 }
+}
+
+/// Law 2: RFC 9113 §5.1.1 — stream IDs strictly increase, never exceed 2^31 - 1, and respect parity.
+fn validate_new_stream_id(last_id: u32, new_id: u32, expect_odd: u8) -> StreamIdStep
+    requires { last_id ≤ 2_147_483_647 × expect_odd ≤ 1 }
+    ensures bounded { result.last_id ≤ 2_147_483_647 }
+    ensures monotone_when_ok { (result.ok ≡ 1) → (last_id < result.last_id × result.last_id ≡ new_id) }
+    ensures rejects_regression { (new_id ≤ last_id) → (result.ok ≡ 0 × result.last_id ≡ last_id) }
+    ensures rejects_zero { (new_id ≡ 0) → (result.ok ≡ 0) }
+    ensures accepts_first_odd { (last_id ≡ 0 × new_id ≡ 1 × expect_odd ≡ 1) → (result.ok ≡ 1 × result.last_id ≡ 1) }
+{
+    if new_id == 0 || new_id > MAX_STREAM_ID {
+        return StreamIdStep { last_id, ok: 0 };
+    }
+    // MUTATION_TARGET_STREAM_REGRESSION
+    if new_id <= last_id {
+        return StreamIdStep { last_id, ok: 0 };
+    }
+    let rem = new_id - (new_id / 2) * 2;
+    let parity_ok = if expect_odd == 1 { rem == 1 } else { rem == 0 };
+    if !parity_ok {
+        return StreamIdStep { last_id, ok: 0 };
+    }
+    StreamIdStep { last_id: new_id, ok: 1 }
+}
+
+/// Law 3: RFC 9113 §6.9 — flow-control consumption never underflows.
+fn window_consume(win: u32, delta: u32) -> WindowStep
+    requires { win ≤ 2_147_483_647 }
+    ensures bounded { result.next_window ≤ win }
+    ensures exact_when_ok { (result.ok ≡ 1) → (result.next_window + delta ≡ win) }
+    ensures accepts_fit { (delta ≤ win) → (result.ok ≡ 1) }
+    ensures rejects_underflow { (win < delta) → (result.ok ≡ 0 × result.next_window ≡ win) }
+{
+    if delta > win {
+        WindowStep { next_window: win, ok: 0 }
+    } else {
+        WindowStep { next_window: win - delta, ok: 1 }
+    }
+}
+
+/// Law 4: RFC 9113 §6.9.1 — `WINDOW_UPDATE` never overflows `2^31 - 1` and rejects 0 increment.
+fn window_credit(win: u32, inc: u32) -> WindowStep
+    requires { win ≤ 2_147_483_647 }
+    ensures never_overflows { result.next_window ≤ 2_147_483_647 }
+    ensures rejects_zero { (inc ≡ 0) → (result.ok ≡ 0 × result.next_window ≡ win) }
+    ensures rejects_overflow { (2_147_483_647 - win < inc) → (result.ok ≡ 0 × result.next_window ≡ win) }
+    ensures accepts_fit { (0 < inc × inc ≤ 2_147_483_647 - win) → (result.ok ≡ 1) }
+    ensures exact_when_ok { (result.ok ≡ 1) → (result.next_window ≡ win + inc) }
+{
+    if inc == 0 {
+        return WindowStep { next_window: win, ok: 0 };
+    }
+    // MUTATION_TARGET_WINDOW_OVERFLOW
+    if inc > MAX_WINDOW - win {
+        return WindowStep { next_window: win, ok: 0 };
+    }
+    WindowStep { next_window: win + inc, ok: 1 }
+}
+
+/// Law 5: CVE-2023-44487 Rapid-Reset cap — reset budget can never exceed `max_resets` and triggers GOAWAY.
+fn rapid_reset_step(resets: u32, max_resets: u32) -> ResetBudgetStep
+    requires { resets ≤ max_resets × max_resets ≤ 1024 }
+    ensures bounded { result.next_resets ≤ max_resets }
+    ensures forces_goaway_at_cap { (resets ≡ max_resets) → (result.goaway ≡ 1 × result.ok ≡ 0) }
+    ensures increments_below_cap { (resets < max_resets) → (result.next_resets ≡ resets + 1 × result.ok ≡ 1 × result.goaway ≡ 0) }
+{
+    // MUTATION_TARGET_RAPID_RESET
+    if resets >= max_resets {
+        ResetBudgetStep { next_resets: resets, goaway: 1, ok: 0 }
+    } else {
+        ResetBudgetStep { next_resets: resets + 1, goaway: 0, ok: 1 }
+    }
+}
+
+/// Law 6: RFC 7541 §4.1 — HPACK dynamic table accounting strictly enforces `next_size <= max_size`.
+fn hpack_table_account(cur_size: u32, entry_size: u32, max_size: u32) -> HpackTableStep
+    requires { cur_size ≤ max_size × max_size ≤ 65_536 }
+    ensures bounded { result.next_size ≤ max_size }
+    ensures oversize_evicts_all { (max_size < entry_size) → (result.next_size ≡ 0 × result.evicted_all ≡ 1) }
+    ensures fits_exact { (entry_size ≤ max_size × cur_size ≤ max_size - entry_size) → (result.next_size ≡ cur_size + entry_size × result.evicted_all ≡ 0) }
+{
+    // MUTATION_TARGET_HPACK_OVERFLOW
+    if entry_size > max_size {
+        HpackTableStep { next_size: 0, evicted_all: 1 }
+    } else if cur_size <= max_size - entry_size {
+        HpackTableStep { next_size: cur_size + entry_size, evicted_all: 0 }
+    } else {
+        HpackTableStep { next_size: max_size, evicted_all: 0 }
+    }
+}
+
+/// Law 7: RFC 6455 §5.5 — WebSocket control frames (`opcode >= 8`) must have `fin == 1` and `len <= 125`.
+fn ws_validate_frame(opcode: u8, fin: u8, payload_len: u64, masked: u8, expect_masked: u8) -> u8
+    requires { opcode ≤ 15 × fin ≤ 1 × masked ≤ 1 × expect_masked ≤ 1 }
+    ensures rejects_unmasked { (expect_masked ≡ 1 × masked ≡ 0) → (result ≡ 0) }
+    ensures rejects_oversized_control { (8 ≤ opcode × 125 < payload_len) → (result ≡ 0) }
+    ensures rejects_fragmented_control { (8 ≤ opcode × fin ≡ 0) → (result ≡ 0) }
+    ensures accepts_valid_control { (8 ≤ opcode × fin ≡ 1 × payload_len ≤ 125 × masked ≡ 1) → (result ≡ 1) }
+{
+    if expect_masked == 1 && masked == 0 {
+        return 0;
+    }
+    if opcode >= 8 {
+        // MUTATION_TARGET_WS_CONTROL
+        if fin == 0 || payload_len > WS_MAX_CONTROL_PAYLOAD {
+            return 0;
+        }
+    }
+    1
+}
+
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let StreamStep { next_state: s1, ok: ok1 } = stream_step(S_IDLE, EV_RECV_HEADERS);
+    let StreamStep { next_state: s2, ok: ok2 } = stream_step(s1, EV_RECV_END_STREAM);
+    let StreamStep { next_state: s3, ok: ok3 } = stream_step(s2, EV_SEND_END_STREAM);
+    let StreamStep { next_state: s4, ok: ok4 } = stream_step(s3, EV_RECV_HEADERS);
+
+    let StreamIdStep { last_id: id1, ok: id_ok1 } = validate_new_stream_id(0, 1, 1);
+    let StreamIdStep { last_id: id2, ok: id_ok2 } = validate_new_stream_id(id1, 1, 1);
+
+    let WindowStep { next_window: w1, ok: wok1 } = window_consume(65_535, 16_384);
+    let WindowStep { next_window: w2, ok: wok2 } = window_credit(w1, 16_384);
+    let WindowStep { next_window: _, ok: wok3 } = window_credit(w2, MAX_WINDOW);
+
+    let ResetBudgetStep { next_resets: r1, goaway: g1, ok: rok1 } = rapid_reset_step(63, 64);
+    let ResetBudgetStep { next_resets: _, goaway: g2, ok: rok2 } = rapid_reset_step(r1, 64);
+
+    let HpackTableStep { next_size: t1, evicted_all: ev1 } = hpack_table_account(1024, 512, 4096);
+    let HpackTableStep { next_size: t2, evicted_all: ev2 } = hpack_table_account(t1, 8192, 4096);
+
+    let ws1 = ws_validate_frame(9, 1, 125, 1, 1);
+    let ws2 = ws_validate_frame(9, 1, 126, 1, 1);
+
+    if s1 == S_OPEN && ok1 == 1 && s2 == S_HALF_CLOSED_REMOTE && ok2 == 1
+        && s3 == S_CLOSED && ok3 == 1 && s4 == S_CLOSED && ok4 == 0
+        && id1 == 1 && id_ok1 == 1 && id2 == 1 && id_ok2 == 0
+        && w1 == 49_151 && wok1 == 1 && w2 == 65_535 && wok2 == 1 && wok3 == 0
+        && r1 == 64 && g1 == 0 && rok1 == 1 && g2 == 1 && rok2 == 0
+        && t1 == 1536 && ev1 == 0 && t2 == 0 && ev2 == 1
+        && ws1 == 1 && ws2 == 0
+    {
+        0
+    } else {
+        1
+    }
+}

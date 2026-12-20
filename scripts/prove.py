@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+# Copyright 2026 Daniel Morris
+# SPDX-License-Identifier: Apache-2.0
+"""AnTT proof driver + 6-mutation negative test suite for `rattle_h2_core`."""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RATTLE_REPO = Path(os.environ.get("RATTLE_REPO", "/Users/dan/code/rattle"))
+PROVE_MACOS = RATTLE_REPO / "rattle/bootstrap/macos/prove_macos.py"
+VERIFY_SRC = ROOT / "crates/core/tests/verify_h2_core.rt"
+PROOFS_ANTT = ROOT / "crates/core/tests/proofs.antt"
+
+MUTATIONS = [
+    (
+        "illegal-closed-to-open",
+        "// MUTATION_TARGET_CLOSED_REOPEN\n        return StreamStep { next_state: S_CLOSED, ok: 0 };",
+        "return StreamStep { next_state: S_OPEN, ok: 1 };",
+    ),
+    (
+        "window-overflow-2p31",
+        "// MUTATION_TARGET_WINDOW_OVERFLOW\n    if inc > MAX_WINDOW - win {",
+        "if inc > MAX_WINDOW {",
+    ),
+    (
+        "rapid-reset-uncapped",
+        "// MUTATION_TARGET_RAPID_RESET\n    if resets >= max_resets {",
+        "if resets > max_resets + 100 {",
+    ),
+    (
+        "hpack-table-overflow",
+        "// MUTATION_TARGET_HPACK_OVERFLOW\n    if entry_size > max_size {",
+        "if entry_size > max_size + 512 {",
+    ),
+    (
+        "stream-id-regression",
+        "// MUTATION_TARGET_STREAM_REGRESSION\n    if new_id <= last_id {",
+        "if new_id + 10 <= last_id {",
+    ),
+    (
+        "ws-oversized-control-frame",
+        "// MUTATION_TARGET_WS_CONTROL\n        if fin == 0 || payload_len > WS_MAX_CONTROL_PAYLOAD {",
+        "if fin == 0 || payload_len > 1024 {",
+    ),
+]
+
+
+def run_prove(src: Path, proofs: Path, out: Path, target: str) -> subprocess.CompletedProcess:
+    cmd = [
+        sys.executable,
+        str(PROVE_MACOS),
+        "--target",
+        target,
+        "-j",
+        "8",
+        "--proof",
+        f"Lib.antt={proofs.resolve()}",
+        str(src),
+        str(out),
+    ]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", default="all", choices=["all", "arm64-macos", "aarch64-linux", "x86_64-linux"])
+    ap.add_argument("--negative", action="store_true")
+    args = ap.parse_args()
+
+    targets = ["arm64-macos", "aarch64-linux", "x86_64-linux"] if args.target == "all" else [args.target]
+    (ROOT / "build").mkdir(parents=True, exist_ok=True)
+
+    for tgt in targets:
+        out = ROOT / "build" / f"rattle_h2_verify_core-{tgt}"
+        if out.exists():
+            out.unlink()
+        print(f"[prove] verify_h2_core ({tgt})...", flush=True)
+        res = run_prove(VERIFY_SRC, PROOFS_ANTT, out, tgt)
+        if res.returncode != 0 or not out.exists():
+            print(res.stdout)
+            print(res.stderr)
+            print(f"[prove] FAIL verify_h2_core ({tgt})")
+            return 1
+        print(f"[prove] PASS verify_h2_core ({tgt}) -> {out} ({out.stat().st_size:,} bytes, 0 axioms, 0 holes)", flush=True)
+        if tgt == "arm64-macos":
+            run = subprocess.run([str(out)])
+            if run.returncode != 0:
+                print(f"[prove] FAIL runtime exit={run.returncode}")
+                return 1
+            print(f"[prove] PASS native runtime execution exit=0 ({tgt})", flush=True)
+
+        if args.negative:
+            orig = VERIFY_SRC.read_text()
+            for name, needle, repl in MUTATIONS:
+                assert needle in orig, f"missing mutation anchor {name}"
+                with tempfile.TemporaryDirectory() as td:
+                    msrc = Path(td) / "verify_h2_core.rt"
+                    mout = Path(td) / "mutated_bin"
+                    msrc.write_text(orig.replace(needle, repl, 1))
+                    mres = run_prove(msrc, PROOFS_ANTT, mout, tgt)
+                    if mres.returncode == 0 or mout.exists():
+                        print(f"[negative] FAIL: mutation `{name}` unexpectedly passed on {tgt}!")
+                        return 1
+                    print(f"[negative] PASS: mutation `{name}` rejected by AnTT (0 binary emitted) [{tgt}]", flush=True)
+
+    print("[prove] ALL rattle_h2_core AnTT verdicts & negative mutations PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# Copyright 2026 Daniel Morris
+# SPDX-License-Identifier: Apache-2.0
+"""CI guardrail checker for `rattle-h2`."""
+
+import json
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BANNED = ["Pin::new_unchecked", "get_unchecked_mut", "Waker::from_raw", "RawWaker", "admit", "sorry", "postulate"]
+CRATES = ["core", "hpack", "h2"]
+
+
+def main() -> int:
+    if list(ROOT.rglob("*.rs")):
+        print("FAIL: .rs files found!")
+        return 1
+
+    # Validate TOML & JSON manifests
+    for rel in ["Seed.toml", "Rattle.toml", "maraca.toml", "snekpm.toml",
+                "crates/core/Seed.toml", "crates/hpack/Seed.toml", "crates/h2/Seed.toml"]:
+        p = ROOT / rel
+        if not p.exists():
+            print(f"FAIL: missing manifest {rel}")
+            return 1
+        tomllib.loads(p.read_text(encoding="utf-8"))
+    rb = json.loads((ROOT / "rattlebell.json").read_text(encoding="utf-8"))
+    assert rb["proof"]["proved"] is True and rb["proof"]["axioms"] == []
+
+    total = 0
+    for c in CRATES:
+        src_dir = ROOT / "crates" / c / "src"
+        loc = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in src_dir.rglob("*.rt"))
+        total += loc
+        print(f"[ci] PASS: crates/{c:<6} {loc:>4} / 1000 LOC")
+        if loc > 1000:
+            print(f"FAIL: crates/{c} exceeds 1000 LOC ({loc})")
+            return 1
+        for f in src_dir.rglob("*.rt"):
+            txt = f.read_text(encoding="utf-8")
+            for b in BANNED:
+                if b in txt:
+                    print(f"FAIL: banned token `{b}` in {f}")
+                    return 1
+            if "async fn" in txt and "pub trait " in txt:
+                print(f"FAIL: check trait async fn in {f}")
+                return 1
+            for line in txt.splitlines():
+                code = line.split("//")[0]
+                if "unsafe " in code or "unsafe{" in code:
+                    print(f"FAIL: unsafe code found in {f}: {line}")
+                    return 1
+
+    print(f"[ci] PASS: rattle-h2 v0.1.0 ({total} total LOC, 3 crates <= 1000, all manifests valid, 0 banned tokens)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

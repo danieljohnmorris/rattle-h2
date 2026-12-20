@@ -1,0 +1,81 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Live HTTP/2 server for `curl --http2-prior-knowledge` (and `curl --http2` over `rattle-tls`)
+//! wire interoperability testing.
+//! Usage:
+//!   h2_interop h2c <port> <max_conns>
+//!   h2_interop h2tls <port> <max_conns>
+
+use rattle_async::net::SocketAddrV4;
+use rattle_async::Runtime;
+use rattle_h2::hpack::HeaderField;
+use rattle_h2::{H2Response, H2ServerConfig, H2ServerConn};
+use rattle_tls::{ServerConfig, TlsAcceptor};
+
+fn parse_u16_str(s: &str, def: u16) -> u16 {
+    let mut v = 0u16;
+    let mut any = false;
+    for &b in s.as_bytes() {
+        if b >= b'0' && b <= b'9' { v = v.saturating_mul(10).saturating_add((b - b'0') as u16); any = true; }
+    }
+    if any { v } else { def }
+}
+
+#[partial] #[unconfined]
+fn main() -> u8 {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = if args.len() >= 2 { args[1].as_str() } else { "h2c" };
+    let port = if args.len() >= 3 { parse_u16_str(&args[2], 18082) } else { 18082 };
+    let max_conns = if args.len() >= 4 { parse_u16_str(&args[3], 1) as usize } else { 1 };
+
+    let Ok(rt) = Runtime::new_current_thread() else { return 1; };
+    let ok = rt.block_on_with(|h| async move {
+        let Ok(listener) = h.tcp_bind(SocketAddrV4::localhost(port)) else { return false; };
+        println!("READY:{port}");
+        let acceptor = TlsAcceptor::new(ServerConfig::self_signed([0x5au8; 32], "localhost", 9001));
+        let mut served = 0usize;
+        while served < max_conns {
+            let Ok((tcp, _)) = listener.accept().await else { return false; };
+            if mode == "h2tls" {
+                let Ok(tls) = acceptor.accept(tcp).await else { return false; };
+                let Ok(mut conn) = H2ServerConn::accept(tls, H2ServerConfig::default_config()).await else { return false; };
+                while let Ok(Some(req)) = conn.next_request().await {
+                    let mut body = String::from("RATTLE-H2-CURL-INTEROP-OK:");
+                    body.push_str(&req.method);
+                    body.push(':');
+                    body.push_str(&req.path);
+                    body.push('\n');
+                    let resp = H2Response::new(
+                        200,
+                        vec![HeaderField::new("content-type", "text/plain"), HeaderField::new("x-server", "rattle-h2/0.1.0")],
+                        body.into_bytes(),
+                    );
+                    let _ = conn.send_response(req.stream_id, resp).await;
+                }
+            } else {
+                let Ok(mut conn) = H2ServerConn::accept(tcp, H2ServerConfig::default_config()).await else { return false; };
+                while let Ok(Some(req)) = conn.next_request().await {
+                    let mut body = String::from("RATTLE-H2-CURL-INTEROP-OK:");
+                    body.push_str(&req.method);
+                    body.push(':');
+                    body.push_str(&req.path);
+                    if !req.body.is_empty() {
+                        body.push(':');
+                        if let Ok(b) = String::from_utf8(req.body) { body.push_str(&b); }
+                    }
+                    body.push('\n');
+                    let resp = H2Response::new(
+                        200,
+                        vec![HeaderField::new("content-type", "text/plain"), HeaderField::new("x-server", "rattle-h2/0.1.0")],
+                        body.into_bytes(),
+                    );
+                    let _ = conn.send_response(req.stream_id, resp).await;
+                }
+            }
+            served += 1;
+        }
+        true
+    });
+    if ok { 0 } else { 1 }
+}

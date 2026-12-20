@@ -1,0 +1,93 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! RFC 7541 Appendix A: all 61 HPACK static table entries (1-indexed).
+
+pub const STATIC_TABLE_LEN: usize = 61;
+
+pub fn static_entry(index: usize) -> Option<(&'static str, &'static str)> {
+    match index {
+        1 => Some((":authority", "")),
+        2 => Some((":method", "GET")),
+        3 => Some((":method", "POST")),
+        4 => Some((":path", "/")),
+        5 => Some((":path", "/index.html")),
+        6 => Some((":scheme", "http")),
+        7 => Some((":scheme", "https")),
+        8 => Some((":status", "200")),
+        9 => Some((":status", "204")),
+        10 => Some((":status", "206")),
+        11 => Some((":status", "304")),
+        12 => Some((":status", "400")),
+        13 => Some((":status", "404")),
+        14 => Some((":status", "500")),
+        15 => Some(("accept-charset", "")),
+        16 => Some(("accept-encoding", "gzip, deflate")),
+        17 => Some(("accept-language", "")),
+        18 => Some(("accept-ranges", "")),
+        19 => Some(("accept", "")),
+        20 => Some(("access-control-allow-origin", "")),
+        21 => Some(("age", "")),
+        22 => Some(("allow", "")),
+        23 => Some(("authorization", "")),
+        24 => Some(("cache-control", "")),
+        25 => Some(("content-disposition", "")),
+        26 => Some(("content-encoding", "")),
+        27 => Some(("content-language", "")),
+        28 => Some(("content-length", "")),
+        29 => Some(("content-location", "")),
+        30 => Some(("content-range", "")),
+        31 => Some(("content-type", "")),
+        32 => Some(("cookie", "")),
+        33 => Some(("date", "")),
+        34 => Some(("etag", "")),
+        35 => Some(("expect", "")),
+        36 => Some(("expires", "")),
+        37 => Some(("from", "")),
+        38 => Some(("host", "")),
+        39 => Some(("if-match", "")),
+        40 => Some(("if-modified-since", "")),
+        41 => Some(("if-none-match", "")),
+        42 => Some(("if-range", "")),
+        43 => Some(("if-unmodified-since", "")),
+        44 => Some(("last-modified", "")),
+        45 => Some(("link", "")),
+        46 => Some(("location", "")),
+        47 => Some(("max-forwards", "")),
+        48 => Some(("proxy-authenticate", "")),
+        49 => Some(("proxy-authorization", "")),
+        50 => Some(("range", "")),
+        51 => Some(("referer", "")),
+        52 => Some(("refresh", "")),
+        53 => Some(("retry-after", "")),
+        54 => Some(("server", "")),
+        55 => Some(("set-cookie", "")),
+        56 => Some(("strict-transport-security", "")),
+        57 => Some(("transfer-encoding", "")),
+        58 => Some(("user-agent", "")),
+        59 => Some(("vary", "")),
+        60 => Some(("via", "")),
+        61 => Some(("www-authenticate", "")),
+        _ => None,
+    }
+}
+
+/// Find exact (index, exact_value_match) in the RFC 7541 static table.
+pub fn find_static(name: &str, value: &str) -> (Option<usize>, bool) {
+    let mut name_hit: Option<usize> = None;
+    let mut i = 1usize;
+    while i <= STATIC_TABLE_LEN {
+        if let Some((n, v)) = static_entry(i) {
+            if n == name {
+                if v == value {
+                    return (Some(i), true);
+                }
+                if name_hit.is_none() {
+                    name_hit = Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    (name_hit, false)
+}

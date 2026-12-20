@@ -1,0 +1,16 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_h2` — Pure-Rattle, zero-C, AnTT-verified multiplexed HTTP/2 (RFC 9113) &
+//! WebSocket (RFC 6455) over `rattle-async` (works over `AsyncTcpStream`, `SimTcpStream`,
+//! and `rattle_tls::TlsStream`).
+
+pub mod client;
+pub mod server;
+pub mod ws;
+
+pub use client::H2ClientConn;
+pub use rattle_h2_core as core;
+pub use rattle_h2_hpack as hpack;
+pub use server::{H2Error, H2Request, H2Response, H2ServerConfig, H2ServerConn};
+pub use ws::{WebSocketStream, WsMessage, base64_encode, sha1, ws_accept_key};

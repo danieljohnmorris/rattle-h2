@@ -1,0 +1,18 @@
+{
+  "name": "rattle_h2",
+  "version": "0.1.0",
+  "description": "Pure-Rattle, zero-C, AnTT-verified multiplexed HTTP/2 (RFC 9113) + WebSocket (RFC 6455) over rattle-async.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/danieljohnmorris/rattle-h2",
+  "keywords": ["http2", "h2", "websocket", "rfc9113", "antt", "verified"],
+  "root": "crates/h2/src/lib.rt",
+  "targets": [],
+  "proof": {
+    "proved": true,
+    "unprovedModules": [],
+    "axioms": []
+  },
+  "dependencies": {
+    "rattle_async_core": "^0.5.0"
+  }
+}
