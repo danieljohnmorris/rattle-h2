@@ -24,6 +24,8 @@ jobs:
           python3 -m py_compile scripts/build.py scripts/prove.py scripts/ci_check.py
           bash -n scripts/fetch_deps.sh
           bash -n scripts/test_curl_interop.sh
+          bash -n scripts/test_entropy.sh
+          python3 scripts/test_prove.py
 
   runtime-and-model:
     # Use standard public macOS runners only. Run locally for private checkouts.
@@ -51,5 +53,6 @@ jobs:
           ./build/roundtrip
           python3 scripts/build.py tests/test_h2_async.rt --with-tls -o build/test_h2_async-arm64-macos
           ./build/test_h2_async-arm64-macos
+          bash scripts/test_entropy.sh
           python3 scripts/build.py examples/h2_interop/src/main.rt --with-tls -o build/h2_interop-arm64-macos
           CURL_BIN="$(brew --prefix curl)/bin/curl" bash scripts/test_curl_interop.sh

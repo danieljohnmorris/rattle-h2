@@ -15,7 +15,8 @@ cleanup() {
 trap cleanup EXIT
 "$curl_bin" -q --version
 for mode in h2c h2tls; do
-    "$bin" "$mode" 0 2 >"$log" 2>&1 &
+    : >"$log"
+    "$bin" "$mode" 0 2 >>"$log" 2>&1 &
     pid=$!
     for _ in {1..100}; do
         grep -q '^READY:[0-9]' "$log" && break

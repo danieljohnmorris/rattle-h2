@@ -5,6 +5,7 @@
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,7 +51,7 @@ MUTATIONS = [
 ]
 
 
-def run_prove(src: Path, proofs: Path, out: Path, target: str) -> subprocess.CompletedProcess:
+def run_prove(src: Path, proofs: Path, out: Path, target: str, *, timeout: int = 600) -> subprocess.CompletedProcess:
     cmd = [
         sys.executable,
         str(PROVE_MACOS),
@@ -63,7 +64,16 @@ def run_prove(src: Path, proofs: Path, out: Path, target: str) -> subprocess.Com
         str(src),
         str(out),
     ]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # The wrapper launches compiler workers that also write to the proof cache.
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def main() -> int:
