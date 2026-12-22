@@ -131,11 +131,12 @@ async fn overflow(setting: bool, fail_reset: bool) -> bool {
 }
 
 #[partial] #[unconfined]
-async fn late_request_data(fail_credit: bool) -> bool {
+async fn late_request_data(fail_credit: bool, malformed: bool) -> bool {
     let mut input = H2_CLIENT_PREFACE.to_vec();
     input.extend_from_slice(&encode_settings(&[]));
     input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
     input.extend_from_slice(&encode_window_update(1, 0x7fff_ffff));
+    if malformed { input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0])); }
     input.extend_from_slice(&encode_frame(FRAME_DATA, 0, 1, b"late"));
     input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM | FLAG_PADDED, 1, &[1, b'x', 0]));
     input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &[0x82, 0x86, 0x84]));
@@ -144,9 +145,12 @@ async fn late_request_data(fail_credit: bool) -> bool {
     out.lock().bytes.clear();
     out.lock().writes = 0;
     if fail_credit { out.lock().fail_at = 3; return matches!(s.next_request().await, Err(H2Error::Io)); }
-    let Ok(Some(req)) = s.next_request().await else { return false; };
     let mut expected = rattle_h2::core::encode_settings_ack();
     expected.extend_from_slice(&encode_rst_stream(1, ERR_FLOW_CONTROL_ERROR));
+    if malformed {
+        return matches!(s.next_request().await, Err(H2Error::ProtocolError)) && out.lock().bytes == expected;
+    }
+    let Ok(Some(req)) = s.next_request().await else { return false; };
     expected.extend_from_slice(&encode_window_update(0, 4));
     expected.extend_from_slice(&encode_window_update(0, 3));
     if req.stream_id != 3 || !req.body.is_empty() || out.lock().bytes != expected { return false; }
@@ -213,7 +217,8 @@ pub async fn check() -> bool {
     if !overflow(false, false).await || !overflow(false, true).await || !overflow(true, false).await {
         println!("window overflow scope failed"); return false;
     }
-    if !late_request_data(false).await || !late_request_data(true).await { println!("late request DATA failed"); return false; }
+    if !late_request_data(false, false).await || !late_request_data(true, false).await
+        || !late_request_data(false, true).await { println!("late request DATA failed"); return false; }
     if !reset_history().await { println!("reset history failed"); return false; }
     headers().await
 }
