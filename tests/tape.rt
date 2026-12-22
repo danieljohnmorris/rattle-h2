@@ -1,0 +1,40 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finite peer bytes, fragmented reads, and an observable output channel.
+use core::task::{Context, Poll};
+use rattle_async_core::traits::{AsyncRead, AsyncWrite};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+#[derive(Drop)]
+pub struct Output { pub bytes: Vec<u8>, pub fail: bool }
+#[derive(Drop)]
+pub struct Tape { input: Vec<u8>, at: usize, output: Arc<Mutex<Output>> }
+
+pub fn peer(input: Vec<u8>) -> (Tape, Arc<Mutex<Output>>) {
+    let output = Arc::new(Mutex::new(Output { bytes: Vec::new(), fail: false }));
+    (Tape { input, at: 0, output: output.clone() }, output)
+}
+
+impl AsyncRead for Tape {
+    #[partial]
+    fn poll_read(&pin mut self, _cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let n = self.input.len().saturating_sub(self.at).min(buf.len()).min(5);
+        let end = self.at.saturating_add(n);
+        if end <= self.input.len() && n <= buf.len() { buf[..n].copy_from_slice(&self.input[self.at..end]); }
+        self.at = end;
+        Poll::Ready(Ok(n))
+    }
+}
+impl AsyncWrite for Tape {
+    #[partial] #[unconfined]
+    fn poll_write(&pin mut self, _cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let mut out = self.output.lock();
+        if out.fail { return Poll::Ready(Err(io::Error::from(io::ErrorKind::Other))); }
+        out.bytes.extend_from_slice(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+    fn poll_flush(&pin mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_shutdown(&pin mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+}

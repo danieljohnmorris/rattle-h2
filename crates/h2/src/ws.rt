@@ -203,7 +203,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
     #[partial] #[unconfined] pub async fn connect(stream: S, host: &str, path: &str) -> io::Result<WebSocketStream<S>> {
         let mut inner = Box::pin(stream);
         let mut nonce = [0u8; 16];
-        if std::os::linux::getrandom(&mut nonce, 0) != 16 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+        if crate::getrandom(&mut nonce, 0) != 16 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
         let client_key = base64_encode(&nonce);
         let expected_accept = ws_accept_key(&client_key);
         let mut req = String::from("GET ");
@@ -236,7 +236,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
     #[partial] #[unconfined] async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let mask = if self.is_server { None } else {
             let mut key = [0u8; 4];
-            if std::os::linux::getrandom(&mut key, 0) != 4 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+            if crate::getrandom(&mut key, 0) != 4 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
             Some(key)
         };
         let bytes = encode_ws_frame(opcode, true, payload, mask)

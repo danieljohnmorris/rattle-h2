@@ -1,9 +1,14 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end async HTTP/2 (RFC 9113), HPACK Huffman/Dynamic Table (RFC 7541),
-//! WebSocket (RFC 6455), TLS 1.3 + HTTP/2 (`h2` over `rattle-tls`), and deterministic
-//! `SimCluster` flow-control backpressure & CVE-2023-44487 Rapid-Reset mitigation tests!
+//! Buffered HTTP/2, HPACK, WebSocket, TLS and simulated reset-budget checks.
+// RFC 7541 Appendix C.4.1: Copyright (c) 2015 IETF Trust and the persons identified as authors of the code. All rights reserved.
+// Redistribution and use in source and binary forms, with or without modification, is permitted pursuant to,
+// and subject to the license terms contained in, the Revised BSD License set forth in Section 4.c of the
+// IETF Trust’s Legal Provisions Relating to IETF Documents (https://trustee.ietf.org/license-info).
+
+mod tape;
+mod wire;
 
 use rattle_async::net::SocketAddrV4;
 use rattle_async::reactor::monotonic_now_ms;
@@ -60,6 +65,8 @@ fn main() -> u8 {
     let t0 = monotonic_now_ms();
     let Ok(rt) = Runtime::new_current_thread() else { return 1; };
     let (h2_ok, h2_tls_ok, ws_ok) = rt.block_on_with(|h| async move {
+        if !wire::check().await { println!("FAIL: wire regression"); return (false, false, false); }
+        println!("  Frame boundaries, credit, reset and transport errors PASS");
         // 2. Multiplexed 16-stream HTTP/2 over AsyncTcpStream
         let Ok(l1) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return (false, false, false); };
         let Ok(a1) = l1.local_addr() else { return (false, false, false); };

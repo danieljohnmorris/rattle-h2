@@ -6,6 +6,7 @@ All notable changes to `rattle-h2` are documented in this file.
 
 - Build from pinned public sources with async 0.8.0 and TLS 0.5.0. Add a client/server round trip and check ALPN and response trailers.
 - Reject buffered sends beyond available credit before writing headers. Report incomplete frame reads and failed acknowledgements. Use OS randomness for WebSocket client keys and masks.
+- Apply changes in peer stream credit to pending responses. Account for in-flight data after a reset without reopening the stream. Distinguish invalid window updates from overflow.
 - Clarify that AnTT results apply to the standalone model, not the runtime.
 
 ## [0.2.0] - 2026-12-20

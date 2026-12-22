@@ -11,7 +11,7 @@ use rattle_h2_core::{
     EV_SEND_DATA, EV_SEND_END_STREAM, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED,
     FLAG_PRIORITY, FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING,
     FRAME_PRIORITY, FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, FrameHeader,
-    H2_CLIENT_PREFACE, S_CLOSED, S_IDLE, SETTINGS_INITIAL_WINDOW_SIZE,
+    H2_CLIENT_PREFACE, MAX_WINDOW_SIZE, S_CLOSED, S_IDLE, SETTINGS_INITIAL_WINDOW_SIZE,
     SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE, encode_frame, encode_goaway,
     encode_ping, encode_settings, encode_settings_ack, encode_window_update,
     is_valid_max_frame_size, parse_u32_be, rapid_reset_step, stream_step, validate_new_stream_id,
@@ -67,7 +67,7 @@ impl H2Response {
 
 #[derive(Drop)]
 struct ServerStream {
-    id: u32, state: u8, recv_window: u32, send_window: u32,
+    id: u32, state: u8, recv_window: u32, send_window: i64,
     method: String, path: String, scheme: String, authority: String,
     headers: Vec<HeaderField>, body: Vec<u8>,
 }
@@ -121,12 +121,11 @@ pub(crate) fn strip_data_padding(flags: u8, payload: &[u8]) -> Option<&[u8]> {
     if 1 <= end && end <= payload.len() { Some(&payload[1..end]) } else { None }
 }
 
-#[partial] fn status_to_string(code: u16) -> String {
-    if code == 0 { return String::from("0"); }
-    let mut digits = Vec::new(); let mut v = code;
-    while v > 0 { digits.push(b'0'.saturating_add((v % 10) as u8)); v /= 10; }
-    digits.reverse();
-    String::from_utf8(digits).unwrap_or_else(|_| String::from("200"))
+pub(crate) fn window_increment(payload: &[u8]) -> Result<u32, H2Error> {
+    if payload.len() != 4 { return Err(H2Error::FrameSizeError); }
+    let inc = parse_u32_be(payload).ok_or(H2Error::FrameSizeError)? & MAX_WINDOW_SIZE;
+    if inc == 0 { return Err(H2Error::ProtocolError); }
+    Ok(inc)
 }
 
 #[partial] fn usize_to_string(mut v: usize) -> String {
@@ -191,7 +190,16 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                         let id = ((payload[off] as u16) << 8) | (payload[off + 1] as u16);
                         let end = off.saturating_add(6);
                         let val = if end <= payload.len() { parse_u32_be(&payload[off + 2..end]).unwrap_or(0) } else { 0 };
-                        if id == SETTINGS_INITIAL_WINDOW_SIZE { self.peer_initial_window = val; }
+                        if id == SETTINGS_INITIAL_WINDOW_SIZE {
+                            if val > MAX_WINDOW_SIZE { return Err(H2Error::FlowControlError); }
+                            // RFC 9113 §6.9.2: a reduction can leave a negative balance.
+                            let delta = val as i64 - self.peer_initial_window as i64;
+                            for stream in &mut self.streams {
+                                stream.send_window += delta;
+                                if stream.send_window > MAX_WINDOW_SIZE as i64 { return Err(H2Error::FlowControlError); }
+                            }
+                            self.peer_initial_window = val;
+                        }
                         if id == SETTINGS_MAX_FRAME_SIZE && is_valid_max_frame_size(val) { self.peer_max_frame_size = val; }
                         off = end;
                     }
@@ -209,7 +217,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
             if hdr.frame_type == FRAME_PRIORITY { continue; }
             if hdr.frame_type == FRAME_GOAWAY { return Ok(None); }
             if hdr.frame_type == FRAME_WINDOW_UPDATE {
-                let inc = parse_u32_be(&payload).unwrap_or(0) & 0x7fff_ffff;
+                let inc = window_increment(&payload)?;
                 if hdr.stream_id == 0 {
                     let step = window_credit(self.conn_send_window, inc);
                     if step.ok == 0 {
@@ -219,12 +227,9 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                     self.conn_send_window = step.next_window;
                 } else if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
                     if idx < self.streams.len() {
-                        let step = window_credit(self.streams[idx].send_window, inc);
-                        if step.ok == 0 {
-                            let _ = write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_FLOW_CONTROL_ERROR)).await;
-                            return Err(H2Error::FlowControlError);
-                        }
-                        self.streams[idx].send_window = step.next_window;
+                        let next = self.streams[idx].send_window + inc as i64;
+                        if next > MAX_WINDOW_SIZE as i64 { return Err(H2Error::FlowControlError); }
+                        self.streams[idx].send_window = next;
                     }
                 }
                 continue;
@@ -280,7 +285,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 if end_stream { let st2 = stream_step(state, EV_RECV_END_STREAM); state = st2.next_state; }
                 self.streams.push(ServerStream {
                     id: hdr.stream_id, state, recv_window: self.cfg.initial_window_size,
-                    send_window: self.peer_initial_window, method: method.clone(), path: path.clone(),
+                    send_window: self.peer_initial_window as i64, method: method.clone(), path: path.clone(),
                     scheme: scheme.clone(), authority: authority.clone(), headers: regular.clone(), body: Vec::new(),
                 });
                 if end_stream {
@@ -342,11 +347,11 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
     #[partial] pub async fn send_response_with_trailers(&mut self, stream_id: u32, resp: H2Response, trailers: &[HeaderField]) -> Result<(), H2Error> {
         let Some(idx) = self.find_stream_mut(stream_id) else { return Err(H2Error::ProtocolError); };
         if idx >= self.streams.len() { return Err(H2Error::ProtocolError); }
-        if resp.body.len() > self.conn_send_window as usize || resp.body.len() > self.streams[idx].send_window as usize {
+        if resp.body.len() > self.conn_send_window as usize || resp.body.len() > self.streams[idx].send_window.max(0) as usize {
             return Err(H2Error::FlowControlError);
         }
         let mut hdrs = Vec::with_capacity(resp.headers.len().saturating_add(2));
-        hdrs.push(HeaderField::new(":status", &status_to_string(resp.status)));
+        hdrs.push(HeaderField::new(":status", &usize_to_string(resp.status as usize)));
         if trailers.is_empty() { hdrs.push(HeaderField::new("content-length", &usize_to_string(resp.body.len()))); }
         let mut hi = 0usize;
         while hi < resp.headers.len() { hdrs.push(resp.headers[hi].clone()); hi = hi.saturating_add(1); }
@@ -370,15 +375,8 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 let cw = window_consume(self.conn_send_window, (n & 0xffff_ffff) as u32);
                 if cw.ok == 0 { return Err(H2Error::FlowControlError); }
                 self.conn_send_window = cw.next_window;
-                if let Some(idx) = self.find_stream_mut(stream_id) {
-                    if idx < self.streams.len() {
-                        let ds = stream_step(self.streams[idx].state, EV_SEND_DATA);
-                        if ds.ok == 0 { return Err(H2Error::ProtocolError); }
-                        let sw = window_consume(self.streams[idx].send_window, (n & 0xffff_ffff) as u32);
-                        if sw.ok == 0 { return Err(H2Error::FlowControlError); }
-                        self.streams[idx].send_window = sw.next_window;
-                    }
-                }
+                if stream_step(self.streams[idx].state, EV_SEND_DATA).ok == 0 { return Err(H2Error::ProtocolError); }
+                self.streams[idx].send_window -= n as i64;
                 let dflags = if last { FLAG_END_STREAM } else { 0 };
                 if end <= resp.body.len() && off <= end {
                     write_all(self.inner.as_mut(), &encode_frame(FRAME_DATA, dflags, stream_id, &resp.body[off..end]))
