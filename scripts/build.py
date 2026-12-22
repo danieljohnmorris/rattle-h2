@@ -1,162 +1,79 @@
 #!/usr/bin/env python3
 # Copyright 2026 Daniel Morris
 # SPDX-License-Identifier: Apache-2.0
-"""Cross-target fast incremental + whole-graph build driver for `rattle-h2`."""
+"""Build a runtime executable from source, without prebuilt dependency caches."""
 
 import argparse
 import os
 import subprocess
-import time
+import tomllib
+from graphlib import TopologicalSorter
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_RATTLE = Path(os.environ.get("RATTLE_ROOT", "/Users/dan/code/rattle"))
-ASYNC_ROOT = Path(os.environ.get("RATTLE_ASYNC_ROOT", "/Users/dan/code/rattle-async"))
-TLS_ROOT = Path(os.environ.get("RATTLE_TLS_ROOT", "/Users/dan/code/rattle-tls"))
-LIBRARY_CRATES = "core,os,access,heap,global,alloc,std"
-STD_ORDER = ["core", "os", "global", "access", "alloc", "heap", "std"]
-
-ASYNC_CRATES = [
-    ("rattle_async_core", "core/src/lib.rt", ["core", "std"]),
-    ("rattle_async_sync", "sync/src/lib.rt", ["core", "os", "std", "rattle_async_core"]),
-    ("rattle_async_channels", "channels/src/lib.rt", ["core", "os", "std", "rattle_async_core"]),
-    ("rattle_async_metrics", "metrics/src/lib.rt", ["core", "os", "std", "rattle_async_core"]),
-    ("rattle_async_executor", "executor/src/lib.rt", ["core", "os", "std", "rattle_async_core", "rattle_async_sync", "rattle_async_metrics"]),
-    ("rattle_async_sim", "sim/src/lib.rt", ["core", "os", "std", "rattle_async_core", "rattle_async_sync", "rattle_async_executor"]),
-    ("rattle_async_sim_net", "sim_net/src/lib.rt", ["core", "os", "std", "rattle_async_core", "rattle_async_sim"]),
-    ("rattle_async_io", "io/src/lib.rt", ["core", "os", "std", "rattle_async_core"]),
-    ("rattle_async_reactor", "reactor/src/lib.rt", ["core", "os", "std", "rattle_async_core"]),
-    ("rattle_async_net", "net/src/lib.rt", ["core", "os", "std", "rattle_async_core", "rattle_async_reactor"]),
-    ("rattle_async_fs", "fs/src/lib.rt", ["core", "os", "std", "rattle_async_core", "rattle_async_sync", "rattle_async_executor", "rattle_async_reactor", "rattle_async_net"]),
-    ("rattle_async", "rattle_async/src/lib.rt", [
-        "core", "os", "std", "rattle_async_core", "rattle_async_sync", "rattle_async_channels",
-        "rattle_async_metrics", "rattle_async_executor", "rattle_async_sim", "rattle_async_sim_net",
-        "rattle_async_io", "rattle_async_reactor", "rattle_async_net", "rattle_async_fs",
-    ]),
-]
-
-TLS_CRATES = [
-    ("rattle_tls_core", "core/src/lib.rt", ["core", "std"]),
-    ("rattle_tls_aes", "aes/src/lib.rt", ["core", "std"]),
-    ("rattle_tls_crypto", "crypto/src/lib.rt", ["core", "std"]),
-    ("rattle_tls", "tls/src/lib.rt", ["core", "std", "rattle_async_core", "rattle_tls_core", "rattle_tls_aes", "rattle_tls_crypto"]),
-]
-
-H2_CRATES = [
-    ("rattle_h2_core", "core/src/lib.rt", ["core", "std"]),
-    ("rattle_h2_hpack", "hpack/src/lib.rt", ["core", "std", "rattle_h2_core"]),
-    ("rattle_h2", "h2/src/lib.rt", ["core", "std", "rattle_async_core", "rattle_h2_core", "rattle_h2_hpack"]),
-]
+ROOT = Path(__file__).resolve().parents[1]
+STD = {
+    "core": [], "os": ["core"], "global": ["core"], "access": ["core", "os"],
+    "alloc": ["core", "global"], "heap": ["core", "os", "access", "alloc"],
+    "std": ["core", "os", "access", "heap", "global", "alloc"],
+}
 
 
-def compile_crate(rattle_bin: Path, cwd: Path, name: str, root_rt: Path, deps: list[str], dirs: dict[str, Path], out_dir: Path, threads: int) -> None:
-    newest = max(p.stat().st_mtime for p in root_rt.parent.rglob("*.rt"))
-    cif, crtc, cmir = out_dir / f"{name}.interface", out_dir / f"{name}.rtc", out_dir / f"{name}.mir"
-    if cif.exists() and crtc.exists() and cmir.exists() and cmir.stat().st_mtime >= newest:
-        return
-    dep_flags = []
-    for d in deps:
-        dd = dirs[d]
-        dep_flags += ["--interface", str(dd / f"{d}.interface"), "--codegen-interface", str(dd / f"{d}.rtc")]
-    subprocess.run([str(rattle_bin), "interface", "--library-crates", LIBRARY_CRATES, "--threads", str(threads),
-                    "--crate-name", name, "--output", str(cif), "--codegen-output", str(crtc),
-                    *dep_flags, str(root_rt.resolve())], cwd=cwd, check=True)
-    subprocess.run([str(rattle_bin), "mir", "--library-crates", LIBRARY_CRATES, "--threads", str(threads),
-                    "--crate-name", name, "--output", str(cmir), *dep_flags, str(root_rt.resolve())], cwd=cwd, check=True)
-
-
-def build_fast_arm64(entry: Path, output: Path, target: str, with_tls: bool, rattle_root: Path, rattle_bin: Path, threads: int) -> None:
-    std_cache = ASYNC_ROOT / "build" / "stdlib-cache"
-    async_mir = ASYNC_ROOT / "build" / "fast-mir"
-    tls_mir = TLS_ROOT / "build" / "fast-mir"
-    work = ROOT / "build" / "fast-mir"
-    work.mkdir(parents=True, exist_ok=True)
-    cwd = rattle_root / "rattle"
-    t0 = time.monotonic()
-
-    dirs: dict[str, Path] = {c: std_cache for c in STD_ORDER}
-    mirs = [str(std_cache / f"{c}.mir") for c in STD_ORDER]
-
-    for name, rel, deps in ASYNC_CRATES:
-        compile_crate(rattle_bin, cwd, name, ASYNC_ROOT / "crates" / rel, deps, dirs, async_mir, threads)
-        dirs[name] = async_mir
-        mirs.append(str(async_mir / f"{name}.mir"))
-
-    extra_names = []
-    if with_tls:
-        for name, rel, deps in TLS_CRATES:
-            compile_crate(rattle_bin, cwd, name, TLS_ROOT / "crates" / rel, deps, dirs, tls_mir, threads)
-            dirs[name] = tls_mir
-            mirs.append(str(tls_mir / f"{name}.mir"))
-            extra_names.append(name)
-
-    for name, rel, deps in H2_CRATES:
-        compile_crate(rattle_bin, cwd, name, ROOT / "crates" / rel, deps, dirs, work, threads)
-        dirs[name] = work
-        mirs.append(str(work / f"{name}.mir"))
-
-    app_deps = ["core", "os", "std"] + [c[0] for c in ASYNC_CRATES] + extra_names + [c[0] for c in H2_CRATES]
-    dep_flags = []
-    for d in app_deps:
-        dd = dirs[d]
-        dep_flags += ["--interface", str(dd / f"{d}.interface"), "--codegen-interface", str(dd / f"{d}.rtc")]
-
-    app_name = entry.stem
-    app_mir = work / f"{app_name}-{target}.mir"
-    subprocess.run([str(rattle_bin), "mir", "--library-crates", LIBRARY_CRATES, "--threads", str(threads),
-                    "--crate-name", app_name, "--output", str(app_mir), *dep_flags, str(entry.resolve())], cwd=cwd, check=True)
-    mirs.append(str(app_mir))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(rattle_bin), "arm64-link", "--unproved", "--target", target, "--crate-name", app_name,
-                    "--output", str(output.resolve()), *mirs], cwd=cwd, check=True)
-    print(f"[build:fast] {app_name} -> {output} ({output.stat().st_size:,} bytes in {time.monotonic() - t0:.2f}s, target={target})")
-
-
-def build_whole(entry: Path, output: Path, target: str, with_tls: bool, rattle_root: Path, rattle_bin: Path, threads: int) -> None:
-    cwd = rattle_root / "rattle"
-    lib = cwd / "library"
-    t0 = time.monotonic()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    specs = [
-        f"core={lib / 'core/src/lib.rt'}",
-        f"os={lib / 'os/src/lib.rt'},core",
-        f"global={lib / 'global/src/lib.rt'},core",
-        f"access={lib / 'access/src/lib.rt'},core,os",
-        f"alloc={lib / 'alloc/src/lib.rt'},core,global",
-        f"heap={lib / 'heap/src/lib.rt'},core,os,access,alloc",
-        f"std={lib / 'std/src/lib.rt'},core,os,access,heap,global,alloc",
-    ]
-    crates = [(n, ASYNC_ROOT / "crates" / r, d) for n, r, d in ASYNC_CRATES]
-    if with_tls:
-        crates += [(n, TLS_ROOT / "crates" / r, d) for n, r, d in TLS_CRATES]
-    crates += [(n, ROOT / "crates" / r, d) for n, r, d in H2_CRATES]
-    for name, root_rt, deps in crates:
-        specs.append(f"{name}={root_rt.resolve()},{','.join(deps)}")
-    app_deps = ["core", "os", "std"] + [c[0] for c in crates]
-    specs.append(f"{entry.stem}={entry.resolve()},{','.join(app_deps)}")
-    cmd = [
-        str(rattle_bin), "build", "--unproved", "--target", target,
-        "--crate-name", entry.stem, "--output", str(output.resolve()),
-        "--threads", str(threads), "--library-crates", LIBRARY_CRATES,
-        *specs,
-    ]
-    subprocess.run(cmd, cwd=cwd, check=True)
-    print(f"[build:whole] {entry.stem} -> {output} ({output.stat().st_size:,} bytes in {time.monotonic() - t0:.2f}s, target={target})")
+def source_root(variable: str, sibling: str) -> Path:
+    return Path(os.environ.get(variable, ROOT.parent / sibling)).resolve()
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("entry", type=Path)
     ap.add_argument("--target", default="arm64-macos", choices=["arm64-macos", "aarch64-linux", "x86_64-linux"])
     ap.add_argument("--with-tls", action="store_true")
     ap.add_argument("-o", "--output", type=Path, required=True)
     ap.add_argument("-j", "--threads", type=int, default=8)
     args = ap.parse_args()
-    rattle_bin = DEFAULT_RATTLE / "build" / "rattle"
-    if args.target in ("arm64-macos", "aarch64-linux"):
-        build_fast_arm64(args.entry, args.output, args.target, args.with_tls, DEFAULT_RATTLE, rattle_bin, args.threads)
-    else:
-        build_whole(args.entry, args.output, args.target, args.with_tls, DEFAULT_RATTLE, rattle_bin, args.threads)
+    compiler = source_root("RATTLE_ROOT", "rattle")
+    roots = [ROOT, source_root("RATTLE_ASYNC_ROOT", "rattle-async")]
+    libraries = ["rattle_async", "rattle_h2"]
+    if args.with_tls:
+        roots.append(source_root("RATTLE_TLS_ROOT", "rattle-tls"))
+        libraries.append("rattle_tls")
+
+    sources = {name: compiler / "rattle/library" / name / "src/lib.rt" for name in STD}
+    graph = dict(STD)
+    for root in roots:
+        for path in (root / "crates").glob("*/Seed.toml"):
+            seed = tomllib.loads(path.read_text())
+            name = seed["seed"]["name"]
+            sources[name] = path.parent / "src/lib.rt"
+            graph[name] = ["core", "os", "std", *seed.get("dependencies", {})]
+
+    # Include only the entry's dependency closure, not optional siblings such as uring.
+    needed = TopologicalSorter()
+    pending = list(libraries)
+    seen = set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        if name not in graph:
+            ap.error(f"missing {name}; check source roots: {roots}")
+        seen.add(name)
+        needed.add(name, *graph[name])
+        pending.extend(graph[name])
+    entry = args.entry.stem
+    if entry in sources:
+        ap.error(f"entry name collides with library: {entry}")
+    sources[entry] = args.entry.resolve()
+    graph[entry] = ["core", "os", "std", *sorted(seen.difference(STD))]
+    needed.add(entry, *graph[entry])
+    specs = [f"{name}={sources[name]}" + "".join(f",{dep}" for dep in graph[name])
+             for name in needed.static_order()]
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([
+        compiler / "build/rattle", "build", "--unproved", "--target", args.target,
+        "--crate-name", entry, "--output", args.output.resolve(), "--threads", str(args.threads),
+        "--library-crates", ",".join(STD), *specs,
+    ], cwd=compiler / "rattle", check=True)
+    print(f"[runtime only] {args.target}: {args.output}")
 
 
 if __name__ == "__main__":

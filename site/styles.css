@@ -1,4 +1,4 @@
-/* Rattle Verified Stack — Editorial Technical Documentation System */
+/* rattle-h2 documentation */
 :root {
   --bg: #FAF9F5;
   --surface: #F2EFE7;
@@ -10,7 +10,7 @@
   --ink-subtle: #66707C;
   --rule: #DDD7C9;
   --rule-strong: #C5BDAB;
-  --accent: #C25120;
+  --accent: #A4431B;
   --accent-hover: #9F3E14;
   --accent-tint: #F9EAE2;
   --verified: #1B6B4A;
@@ -132,7 +132,8 @@ a:hover { color: var(--accent-hover); }
 
 /* Layout Container */
 .container { max-width: var(--max-w); margin: 0 auto; padding: 0 24px; }
-main { padding-bottom: 96px; }
+main { overflow-wrap: anywhere; }
+main p, main ul { max-width: var(--measure); }
 
 /* Hero */
 .hero {
@@ -355,6 +356,8 @@ td.num, th.num { text-align: right; font-family: var(--font-mono); }
 @media (max-width: 860px) {
   .hero-grid { grid-template-columns: 1fr; gap: 32px; }
   .ledger li { grid-template-columns: 1fr; gap: 4px; }
-  .bar-row { grid-template-columns: 1fr; gap: 6px; }
-  .bar-val { text-align: left; }
+  .header-inner { flex-wrap: wrap; gap: 8px; }
+  .logo { white-space: nowrap; }
+  .nav-links { gap: 8px 14px; }
+  .hero { padding: 0 0 32px; }
 }

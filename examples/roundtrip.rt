@@ -1,0 +1,32 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+use rattle_async::Runtime;
+use rattle_async::net::SocketAddrV4;
+use rattle_h2::{H2ClientConn, H2Response, H2ServerConfig, H2ServerConn};
+
+#[partial] #[unconfined]
+fn main() -> u8 {
+    let Ok(rt) = Runtime::new_current_thread() else { println!("runtime failed"); return 1; };
+    let ok = rt.block_on_with(|h| async move {
+        let Ok(listener) = h.tcp_bind(SocketAddrV4::localhost(0)) else { println!("bind failed"); return false; };
+        let Ok(addr) = listener.local_addr() else { return false; };
+        let server = h.spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else { return false; };
+            let Ok(mut conn) = H2ServerConn::accept(tcp, H2ServerConfig::default_config()).await else { return false; };
+            let Ok(Some(req)) = conn.next_request().await else { return false; };
+            if req.method != "GET" || req.path != "/hello" { return false; }
+            if conn.send_response(req.stream_id, H2Response::ok_text("hello")).await.is_err() { return false; }
+            matches!(conn.next_request().await, Ok(None))
+        });
+        let Ok(tcp) = h.tcp_connect(addr).await else { return false; };
+        let Ok(mut client) = H2ClientConn::connect(tcp).await else { return false; };
+        let Ok(id) = client.send_request("GET", "/hello", "http", "localhost", &[], &[]).await else { return false; };
+        let Ok(Some((reply_id, response))) = client.recv_response().await else { return false; };
+        if client.send_goaway().await.is_err() { return false; }
+        server.await == Ok(true) && id == reply_id && response.status == 200 && response.body.as_slice() == b"hello"
+    });
+    if !ok { println!("HTTP/2 round trip failed"); return 1; }
+    println!("GET /hello -> 200 hello");
+    0
+}

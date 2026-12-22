@@ -1,10 +1,11 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle_h2` — Pure-Rattle, zero-C, AnTT-verified multiplexed HTTP/2 (RFC 9113) &
+//! `rattle_h2` — Buffered, multiplexed HTTP/2 (RFC 9113) &
 //! WebSocket (RFC 6455) over `rattle-async` (works over `AsyncTcpStream`, `SimTcpStream`,
 //! and `rattle_tls::TlsStream`).
 
+use std::os::linux::getrandom;
 pub mod client;
 pub mod server;
 pub mod ws;

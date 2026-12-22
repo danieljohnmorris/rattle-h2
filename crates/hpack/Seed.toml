@@ -3,10 +3,10 @@ name = "rattle_h2_hpack"
 version = "0.2.0"
 edition = "2026"
 kind = "lib"
-description = "Pure-Rattle RFC 7541 HPACK static + bounded dynamic table encoder/decoder with canonical Appendix B Huffman coding."
+description = "HPACK encoder and decoder with static and dynamic tables and Huffman decoding."
 license = "Apache-2.0"
 repository = "https://github.com/danieljohnmorris/rattle-h2"
-keywords = ["http2", "hpack", "huffman", "rfc7541", "verified"]
+keywords = ["http2", "hpack", "huffman", "rfc7541"]
 
 [toolchain]
 rattle = "0.1.0"

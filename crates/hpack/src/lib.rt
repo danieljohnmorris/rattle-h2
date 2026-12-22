@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `rattle_h2_hpack` — Pure-Rattle RFC 7541 HPACK static + bounded dynamic table encoder/decoder
-//! with canonical Appendix B Huffman coding. Calls AnTT-proved `hpack_table_account` directly.
+//! with Appendix B Huffman decoding. The encoder emits literal strings.
 
 pub mod huffman;
 pub mod static_table;
@@ -68,7 +68,6 @@ impl DynamicTable {
     #[partial]
     pub fn insert(&mut self, field: HeaderField) {
         let esz = field.entry_size();
-        // Consult AnTT-proved `hpack_table_account` law directly!
         let step = hpack_table_account((self.size & 0xffff_ffff) as u32, (esz & 0xffff_ffff) as u32, (self.max_size & 0xffff_ffff) as u32);
         if step.evicted_all == 1 {
             self.entries.clear();

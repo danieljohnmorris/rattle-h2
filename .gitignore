@@ -3,3 +3,11 @@ build/
 *.o
 .DS_Store
 __pycache__/
+/.unlazy/
+/GATES.md
+/GOAL.md
+/PLAN.md
+/PM_BOARD.md
+/docs/pm-board.html
+/docs/epics/
+/docs/*.pdf

@@ -3,139 +3,38 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rattle-h2 v0.1.0 — AnTT-Verified HTTP/2 (RFC 9113) + WebSocket (RFC 6455)</title>
-  <meta property="og:title" content="rattle-h2 v0.1.0">
-  <meta property="og:description" content="Pure-Rattle, zero-C, AnTT-verified HTTP/2 (RFC 9113) + WebSocket (RFC 6455) with provable CVE-2023-44487 Rapid-Reset cap.">
-  <meta property="og:image" content="https://danieljohnmorris.github.io/rattle-h2/assets/social-preview.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <title>Overview · rattle-h2</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="stack-bar">
-    <div class="stack-bar-inner">
-      <span class="stack-brand">Rattle Verified Stack</span>
-      <nav class="stack-links">
-        <a href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
-        <a href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
-        <a href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
-        <a href="https://danieljohnmorris.github.io/rattle-h2/" class="active">rattle-h2</a>
-        <a href="https://maraca.dev">maraca.dev</a>
-      </nav>
-    </div>
+<header class="site-header"><div class="header-inner">
+  <a class="logo" href="index.html">rattle-h2</a>
+  <nav class="nav-links">
+    <a href="index.html" class="current" aria-current="page">Overview</a>
+    <a href="guide.html">Guide &amp; interop</a>
+    <a href="proofs.html">AnTT model</a>
+    <a href="https://github.com/danieljohnmorris/rattle-h2" class="nav-cta">GitHub</a>
+  </nav>
+</div></header>
+<main style="padding: 40px 0 64px">
+<section class="hero"><div class="container hero-grid"><div>
+<h1>HTTP/2 on an async byte stream</h1>
+<p class="lead">Send and serve small, multiplexed messages in Rattle. Bring your own transport and executor. No framework or TLS dependency required.</p>
+<div class="hero-actions"><a class="btn-secondary" href="guide.html">Run the example</a><a class="btn-secondary" href="proofs.html">Check proof scope</a></div>
+</div><ul class="ledger">
+<li><span class="ledger-key">Protocol</span><span class="ledger-val"><code>rattle_h2</code> handles buffered requests, responses and response trailers.</span></li>
+<li><span class="ledger-key">Transport</span><span class="ledger-val"><code>AsyncRead + AsyncWrite + Drop</code> over TCP, TLS or a simulated stream.</span></li>
+<li><span class="ledger-key">Header compression</span><span class="ledger-val"><code>rattle_h2_hpack</code> decodes Huffman strings without a networking runtime.</span></li>
+<li><span class="ledger-key">Framing</span><span class="ledger-val"><code>rattle_h2_core</code> has no seed dependencies.</span></li></ul></div></section>
+<div class="container"><h2>Which version?</h2><p>The <a href="https://maraca.dev/api/v1/seeds/rattle_h2">Maraca 0.1.0 archive</a> predates the source tree's response trailers, updated dependencies and WebSocket randomness changes. Use source for networking examples. Do not use the old WebSocket client on untrusted networks.</p>
+<h2>Where it fits</h2><p>Use a web framework if you need routing. Choose a streaming protocol implementation for large bodies or gRPC. This library buffers complete messages, combines response trailers with headers and does not drain outstanding streams automatically. WebSocket uses HTTP/1.1 Upgrade, not HTTP/2 extended CONNECT.</p></div>
+</main>
+<footer class="site-footer"><div class="footer-inner">
+  <div>rattle-h2 · Apache-2.0 · Community project</div>
+  <div class="footer-stack">
+    <a href="https://github.com/danieljohnmorris/rattle-async">rattle-async</a>
+    <a href="https://github.com/danieljohnmorris/rattle-tls">rattle-tls</a>
   </div>
-  <header class="site-header">
-    <div class="header-inner">
-      <a class="logo" href="index.html"><span>rattle-h2</span><span class="logo-ver">v0.1.0</span></a>
-      <nav class="nav-links">
-        <a href="index.html" class="current">Overview</a>
-        <a href="guide.html">Guide &amp; Interop</a>
-        <a href="proofs.html">AnTT Proofs</a>
-        <a href="https://github.com/danieljohnmorris/rattle-h2" class="nav-cta">GitHub</a>
-      </nav>
-    </div>
-  </header>
-
-  <main>
-    <section class="hero">
-      <div class="container hero-grid">
-        <div>
-          <h1>HTTP/2 &amp; WebSockets, proved against Rapid-Reset.</h1>
-          <p class="lead">
-            Pure-Rattle <code>RFC 9113</code> multiplexed HTTP/2, <code>RFC 7541</code> HPACK with canonical
-            Huffman coding, and <code>RFC 6455</code> WebSockets built on <code>rattle-async</code> and
-            <code>rattle-tls</code> — verified live against <code>curl --http2</code> (<code>nghttp2</code>).
-          </p>
-          <div class="hero-actions">
-            <div class="install-cmd">
-              <span>$ maraca add rattle_h2</span>
-              <button type="button" data-copy="maraca add rattle_h2">Copy</button>
-            </div>
-            <a class="btn-secondary" href="guide.html">Read the guide</a>
-            <a class="btn-secondary" href="proofs.html">Inspect proofs</a>
-          </div>
-        </div>
-        <ul class="ledger">
-          <li><span class="ledger-key">AnTT Kernel</span><span class="ledger-val"><strong>verify_h2_core.rt</strong> · 3/3 targets · 0 axioms · 18/18 negative mutations rejected</span></li>
-          <li><span class="ledger-key">Rapid-Reset</span><span class="ledger-val"><strong>CVE-2023-44487 proved cap</strong> · forces <code>GOAWAY(ENHANCE_YOUR_CALM)</code></span></li>
-          <li><span class="ledger-key">curl Interop</span><span class="ledger-val"><strong>Live nghttp2 wire interop</strong> · <code>GET</code> &amp; <code>POST</code> · RFC 7541 Huffman</span></li>
-          <li><span class="ledger-key">Transports</span><span class="ledger-val"><code>AsyncTcpStream</code> · <code>rattle_tls::TlsStream</code> · <code>SimCluster</code> · 0 <code>unsafe</code></span></li>
-        </ul>
-      </div>
-    </section>
-
-    <div class="container">
-      <h2>Quickstart</h2>
-      <div class="code-tabs">
-        <div class="tab-bar" role="tablist">
-          <button class="tab-btn" role="tab" aria-selected="true" data-tab="h2">Multiplexed HTTP/2</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="ws">RFC 6455 WebSocket</button>
-          <button class="tab-btn" role="tab" aria-selected="false" data-tab="curl">Live curl --http2</button>
-        </div>
-        <div class="tab-panel active" data-panel="h2">
-<pre>use rattle_async::net::SocketAddrV4;
-use rattle_async::Runtime;
-use rattle_h2::{H2ClientConn, H2Response, H2ServerConfig, H2ServerConn};
-
-let listener = h.tcp_bind(SocketAddrV4::localhost(0))?;
-let addr = listener.local_addr()?;
-
-let srv = h.spawn(async move {
-    let (tcp, _) = listener.accept().await?;
-    let mut conn = H2ServerConn::accept(tcp, H2ServerConfig::default_config()).await?;
-    while let Ok(Some(req)) = conn.next_request().await {
-        conn.send_response(req.stream_id, H2Response::ok_text("hello HTTP/2")).await?;
-    }
-    Ok(())
-});
-
-let tcp = h.tcp_connect(addr).await?;
-let mut cli = H2ClientConn::connect(tcp).await?;
-let sid = cli.send_request("GET", "/hello", "http", "localhost", &amp;[], &amp;[]).await?;
-let (_id, resp) = cli.recv_response().await?.unwrap();</pre>
-        </div>
-        <div class="tab-panel" data-panel="ws">
-<pre>use rattle_h2::{WebSocketStream, WsMessage};
-
-// Server Upgrade (pure-Rattle SHA-1 + Base64 Sec-WebSocket-Accept):
-let mut ws = WebSocketStream::accept(tcp).await?;
-if let WsMessage::Text(msg) = ws.recv_message().await? {
-    ws.send_text(&amp;msg).await?;
-}</pre>
-        </div>
-        <div class="tab-panel" data-panel="curl">
-<pre>$ bash scripts/test_curl_interop.sh
-=== [1/2] curl --http2-prior-knowledge GET + POST (multiplexed) &lt;-&gt; rattle-h2 ===
-HTTP/2 200
-content-length: 40
-content-type: text/plain
-x-server: rattle-h2/0.1.0
-
-RATTLE-H2-CURL-INTEROP-OK:GET:/hello-h2
-PASS: live curl --http2-prior-knowledge (nghttp2) &lt;-&gt; rattle-h2 wire interoperability verified!</pre>
-        </div>
-      </div>
-
-      <h2>Architecture</h2>
-      <div class="diagram-frame">
-        <img src="assets/banner.svg" alt="rattle-h2 v0.1.0 architecture banner">
-        <div class="diagram-caption">Three zero-C, zero-<code>unsafe</code> crates (<code>rattle_h2_core</code> 456 LOC, <code>rattle_h2_hpack</code> 468 LOC, <code>rattle_h2</code> &le; 1,000 LOC) calling AnTT-proved RFC 9113, RFC 7541, and RFC 6455 laws directly at runtime.</div>
-      </div>
-    </div>
-  </main>
-
-  <footer class="site-footer">
-    <div class="footer-inner">
-      <div><strong>rattle-h2 v0.1.0</strong> · Apache-2.0 · Rattle Verified Stack</div>
-      <div class="footer-stack">
-        <a href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
-        <a href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
-        <a href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
-        <a href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
-      </div>
-    </div>
-  </footer>
-  <script src="app.js"></script>
+</div></footer>
 </body>
 </html>

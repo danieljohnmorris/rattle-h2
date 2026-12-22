@@ -1,0 +1,224 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::tape::peer;
+use rattle_h2::core::{encode_frame, encode_settings, encode_window_update, encode_rst_stream, encode_goaway, ERR_CANCEL, ERR_FLOW_CONTROL_ERROR,
+    FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
+    FRAME_DATA, FRAME_HEADERS, FRAME_WINDOW_UPDATE, H2_CLIENT_PREFACE, SETTINGS_INITIAL_WINDOW_SIZE};
+use rattle_h2::hpack::HeaderField;
+use rattle_h2::{H2ClientConn, H2Error, H2Response, H2ServerConfig, H2ServerConn};
+
+#[partial] #[unconfined]
+async fn client_error(input: Vec<u8>, fail_at: usize, expected: H2Error) -> bool {
+    let (io, out) = peer(input);
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) { return false; }
+    out.lock().writes = 0;
+    out.lock().fail_at = fail_at;
+    let Err(err) = c.recv_response().await else { return false; };
+    err == expected && out.lock().writes == fail_at
+}
+
+#[partial] #[unconfined]
+async fn frames() -> bool {
+    let (io, _) = peer(Vec::new());
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if !matches!(c.recv_response().await, Ok(None)) { return false; }
+    if !client_error(vec![0u8; 8], 0, H2Error::Io).await { return false; }
+    if !client_error(encode_settings(&[]), 1, H2Error::Io).await { return false; }
+    for write in [1usize, 2] {
+        if !client_error(encode_frame(FRAME_DATA, 0, 1, b"a"), write, H2Error::Io).await { return false; }
+    }
+    for id in [0u32, 2, 3] {
+        if !client_error(encode_frame(FRAME_DATA, 0, id, b"a"), 0, H2Error::ProtocolError).await { return false; }
+    }
+    if !client_error(encode_frame(FRAME_DATA, FLAG_PADDED, 3, &[2, 0]), 0, H2Error::ProtocolError).await { return false; }
+    if !client_error(encode_window_update(0, 0), 0, H2Error::ProtocolError).await { return false; }
+    if !client_error(encode_window_update(0, 0x7fff_ffff), 0, H2Error::FlowControlError).await { return false; }
+    for n in [3usize, 5] {
+        if !client_error(encode_frame(FRAME_WINDOW_UPDATE, 0, 0, &vec![1u8; n]), 0, H2Error::FrameSizeError).await { return false; }
+    }
+    if !client_error(encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0]), 0, H2Error::ProtocolError).await { return false; }
+    let head = encode_frame(FRAME_HEADERS, FLAG_PADDED | FLAG_PRIORITY, 1, &[1, 0, 0, 0, 0, 1, 0]);
+    let mut wrong = head.clone();
+    wrong.extend_from_slice(&encode_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 3, &[0x88]));
+    if !client_error(wrong, 0, H2Error::ProtocolError).await { return false; }
+    let mut input = head;
+    input.extend_from_slice(&encode_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, &[0x88]));
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_PADDED | FLAG_END_STREAM, 1, b"\x02ok\x00\x00"));
+    let (io, out) = peer(input);
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) { return false; }
+    out.lock().bytes.clear();
+    let Ok(Some((1, reply))) = c.recv_response().await else { return false; };
+    reply.status == 200 && reply.body.as_slice() == b"ok" && out.lock().bytes == encode_window_update(0, 5)
+}
+
+#[partial] #[unconfined]
+async fn reset() -> bool {
+    let mut input = encode_frame(FRAME_DATA, 0, 1, b"late");
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &[0x88]));
+    let (io, out) = peer(input);
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) || c.send_rst_stream(1, ERR_CANCEL).await.is_err()
+        || c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(3) { return false; }
+    out.lock().bytes.clear();
+    let Ok(Some((3, reply))) = c.recv_response().await else { return false; };
+    if reply.status != 200 || out.lock().bytes != encode_window_update(0, 4) { return false; }
+    let (io, out) = peer(encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0]));
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) || c.send_rst_stream(1, ERR_CANCEL).await.is_err() { return false; }
+    out.lock().bytes.clear();
+    matches!(c.recv_response().await, Err(H2Error::ProtocolError)) && out.lock().bytes.is_empty()
+}
+
+#[partial] #[unconfined]
+async fn credit(reduced: bool) -> bool {
+    // Leave exactly two connection bytes, or plenty of connection credit but only two stream bytes.
+    let first = if reduced { 0usize } else { 65533usize };
+    let mut input = if reduced { encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 2)]) } else { Vec::new() };
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x88]));
+    let (io, out) = peer(input);
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if c.send_request("POST", "/", "http", "a", &[], &vec![0u8; first]).await != Ok(1)
+        || !matches!(c.recv_response().await, Ok(Some((1, _)))) { return false; }
+    out.lock().bytes.clear();
+    if c.send_request("POST", "/", "http", "a", &[], b"abc").await != Err(H2Error::FlowControlError)
+        || !out.lock().bytes.is_empty() || c.send_request("POST", "/", "http", "a", &[], b"ab").await != Ok(3) { return false; }
+
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x82, 0x86, 0x84]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 3, &[0x83, 0x86, 0x84]));
+    if reduced {
+        input.extend_from_slice(&encode_window_update(3, 1));
+        input.extend_from_slice(&encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 2)]));
+    }
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 3, b"x"));
+    let (io, out) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    if !matches!(s.next_request().await, Ok(Some(_))) || s.send_response(1, H2Response::new(200, Vec::new(), vec![0u8; first])).await.is_err()
+        || !matches!(s.next_request().await, Ok(Some(_))) { return false; }
+    out.lock().bytes.clear();
+    let over = if reduced { "abcd" } else { "abc" };
+    let exact = if reduced { "abc" } else { "ab" };
+    if s.send_response(3, H2Response::ok_text(over)).await != Err(H2Error::FlowControlError) || !out.lock().bytes.is_empty() { return false; }
+    s.send_response(3, H2Response::ok_text(exact)).await.is_ok() && !out.lock().bytes.is_empty()
+}
+
+#[partial] #[unconfined]
+async fn overflow(setting: bool, fail_reset: bool) -> bool {
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x82, 0x86, 0x84]));
+    input.extend_from_slice(&encode_window_update(1, 0x7fff_ffff - 65535));
+    if setting { input.extend_from_slice(&encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 65536)])); }
+    else { input.extend_from_slice(&encode_window_update(1, 1)); }
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &[0x82, 0x86, 0x84]));
+    let (io, out) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    if !matches!(s.next_request().await, Ok(Some(_))) { return false; }
+    out.lock().bytes.clear();
+    out.lock().writes = 0;
+    if fail_reset { out.lock().fail_at = 1; return matches!(s.next_request().await, Err(H2Error::Io)); }
+    if setting {
+        return matches!(s.next_request().await, Err(H2Error::FlowControlError)) && out.lock().bytes == encode_goaway(1, ERR_FLOW_CONTROL_ERROR);
+    }
+    let Ok(Some(next)) = s.next_request().await else { return false; };
+    if next.stream_id != 3 || out.lock().bytes != encode_rst_stream(1, ERR_FLOW_CONTROL_ERROR) { return false; }
+    s.send_response(1, H2Response::ok_text("late")).await == Err(H2Error::ProtocolError)
+        && s.send_response(3, H2Response::ok_text("ok")).await.is_ok()
+}
+
+#[partial] #[unconfined]
+async fn late_request_data(fail_credit: bool, malformed: bool) -> bool {
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
+    input.extend_from_slice(&encode_window_update(1, 0x7fff_ffff));
+    if malformed { input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0])); }
+    input.extend_from_slice(&encode_frame(FRAME_DATA, 0, 1, b"late"));
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM | FLAG_PADDED, 1, &[1, b'x', 0]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &[0x82, 0x86, 0x84]));
+    let (io, out) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    out.lock().bytes.clear();
+    out.lock().writes = 0;
+    if fail_credit { out.lock().fail_at = 3; return matches!(s.next_request().await, Err(H2Error::Io)); }
+    let mut expected = rattle_h2::core::encode_settings_ack();
+    expected.extend_from_slice(&encode_rst_stream(1, ERR_FLOW_CONTROL_ERROR));
+    if malformed {
+        return matches!(s.next_request().await, Err(H2Error::ProtocolError)) && out.lock().bytes == expected;
+    }
+    let Ok(Some(req)) = s.next_request().await else { return false; };
+    expected.extend_from_slice(&encode_window_update(0, 4));
+    expected.extend_from_slice(&encode_window_update(0, 3));
+    if req.stream_id != 3 || !req.body.is_empty() || out.lock().bytes != expected { return false; }
+    s.send_response(3, H2Response::ok_text("ok")).await.is_ok()
+}
+
+// One turn past the documented history limit: the second ID is still
+// remembered; the first must no longer be treated as locally reset.
+#[partial] #[unconfined]
+async fn reset_history() -> bool {
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    for n in 0u32..129 {
+        let id = 2 * n + 1;
+        input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, id, &[0x83, 0x86, 0x84]));
+        input.extend_from_slice(&encode_window_update(id, 0x7fff_ffff));
+    }
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 3, b"ok"));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 259, &[0x82, 0x86, 0x84]));
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 1, b"old"));
+    let (io, _) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    let Ok(Some(req)) = s.next_request().await else { return false; };
+    req.stream_id == 259 && matches!(s.next_request().await, Err(H2Error::ProtocolError))
+}
+
+#[partial]
+fn field(n: usize) -> HeaderField {
+    let value = String::from_utf8(vec![b'x'; n]).unwrap();
+    HeaderField::new("x", &value)
+}
+
+#[partial] #[unconfined]
+async fn headers() -> bool {
+    // One literal name/value adds six encoding bytes here. The request pseudo-fields add six more.
+    let (io, out) = peer(Vec::new());
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    out.lock().bytes.clear();
+    if c.send_request("GET", "/", "http", "a", &[field(16373)], &[]).await != Err(H2Error::FrameSizeError)
+        || !out.lock().bytes.is_empty() || c.send_request("GET", "/", "http", "a", &[field(16372)], &[]).await != Ok(1)
+        || out.lock().bytes.len() != 9 + 16384 { return false; }
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_STREAM | FLAG_END_HEADERS, 1, &[0x82, 0x86, 0x84]));
+    let (io, out) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    if !matches!(s.next_request().await, Ok(Some(_))) { return false; }
+    out.lock().bytes.clear();
+    // With trailers the only automatic header is the one-byte status.
+    let big = H2Response::new(200, vec![field(16378)], vec![b'a']);
+    if s.send_response_with_trailers(1, big, &[field(1)]).await != Err(H2Error::FrameSizeError) || !out.lock().bytes.is_empty() { return false; }
+    if s.send_response_with_trailers(1, H2Response::ok_text("a"), &[field(16379)]).await != Err(H2Error::FrameSizeError)
+        || !out.lock().bytes.is_empty() { return false; }
+    let exact = H2Response::new(200, vec![field(16377)], vec![b'a']);
+    s.send_response_with_trailers(1, exact, &[field(16378)]).await.is_ok() && out.lock().bytes.len() == 2 * (9 + 16384) + 10
+}
+
+#[partial] #[unconfined]
+pub async fn check() -> bool {
+    if !frames().await { println!("frame decoding or control I/O failed"); return false; }
+    if !reset().await { println!("reset accounting failed"); return false; }
+    if !credit(true).await { println!("stream credit failed"); return false; }
+    if !credit(false).await { println!("connection credit failed"); return false; }
+    if !overflow(false, false).await || !overflow(false, true).await || !overflow(true, false).await {
+        println!("window overflow scope failed"); return false;
+    }
+    if !late_request_data(false, false).await || !late_request_data(true, false).await
+        || !late_request_data(false, true).await { println!("late request DATA failed"); return false; }
+    if !reset_history().await { println!("reset history failed"); return false; }
+    headers().await
+}

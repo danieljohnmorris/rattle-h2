@@ -2,6 +2,11 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "rattle_h2",
-    deps = ["@rattle//library/std", "//crates/core:rattle_h2_core", "//crates/hpack:rattle_h2_hpack"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_async//crates/core:rattle_async_core" if package_name() else "@rattle_async_core//:rattle_async_core",
+        "//crates/core:rattle_h2_core" if package_name() else "@rattle_h2_core//:rattle_h2_core",
+        "//crates/hpack:rattle_h2_hpack" if package_name() else "@rattle_h2_hpack//:rattle_h2_hpack",
+    ],
     visibility = ["//visibility:public"],
 )

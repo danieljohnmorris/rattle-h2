@@ -1,9 +1,8 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure `#![total]` AnTT-verified RFC 9113 (HTTP/2), RFC 7541 (HPACK), and RFC 6455 (WebSocket)
-//! protocol safety laws. Called directly by `rattle_h2` and `rattle_h2_hpack` at runtime, and
-//! formally proved in `crates/core/tests/verify_h2_core.rt` (`0 axioms`, `0 holes`).
+//! Runtime protocol helpers. The standalone AnTT model in `tests/verify_h2_core.rt`
+//! has its own definitions; its contracts do not verify this implementation.
 
 // RFC 9113 §5.1 HTTP/2 7-state stream FSM
 pub const S_IDLE: u8 = 0;
