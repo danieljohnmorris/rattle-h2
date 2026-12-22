@@ -13,7 +13,7 @@ use rattle_h2_core::{
     FRAME_PRIORITY, FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, FrameHeader,
     H2_CLIENT_PREFACE, MAX_WINDOW_SIZE, S_CLOSED, S_IDLE, SETTINGS_INITIAL_WINDOW_SIZE,
     SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE, encode_frame, encode_goaway,
-    encode_ping, encode_settings, encode_settings_ack, encode_window_update,
+    encode_ping, encode_rst_stream, encode_settings, encode_settings_ack, encode_window_update,
     is_valid_max_frame_size, parse_u32_be, rapid_reset_step, stream_step, validate_new_stream_id,
     window_consume, window_credit,
 };
@@ -191,13 +191,17 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                         let end = off.saturating_add(6);
                         let val = if end <= payload.len() { parse_u32_be(&payload[off + 2..end]).unwrap_or(0) } else { 0 };
                         if id == SETTINGS_INITIAL_WINDOW_SIZE {
-                            if val > MAX_WINDOW_SIZE { return Err(H2Error::FlowControlError); }
+                            if val > MAX_WINDOW_SIZE {
+                                self.send_goaway(ERR_FLOW_CONTROL_ERROR).await?;
+                                return Err(H2Error::FlowControlError);
+                            }
                             // RFC 9113 §6.9.2: a reduction can leave a negative balance.
                             let delta = val as i64 - self.peer_initial_window as i64;
-                            for stream in &mut self.streams {
-                                stream.send_window += delta;
-                                if stream.send_window > MAX_WINDOW_SIZE as i64 { return Err(H2Error::FlowControlError); }
+                            if self.streams.iter().any(|s| s.send_window + delta > MAX_WINDOW_SIZE as i64) {
+                                self.send_goaway(ERR_FLOW_CONTROL_ERROR).await?;
+                                return Err(H2Error::FlowControlError);
                             }
+                            for stream in &mut self.streams { stream.send_window += delta; }
                             self.peer_initial_window = val;
                         }
                         if id == SETTINGS_MAX_FRAME_SIZE && is_valid_max_frame_size(val) { self.peer_max_frame_size = val; }
@@ -228,7 +232,12 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 } else if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
                     if idx < self.streams.len() {
                         let next = self.streams[idx].send_window + inc as i64;
-                        if next > MAX_WINDOW_SIZE as i64 { return Err(H2Error::FlowControlError); }
+                        if next > MAX_WINDOW_SIZE as i64 {
+                            self.streams.swap_remove(idx);
+                            let rst = encode_rst_stream(hdr.stream_id, ERR_FLOW_CONTROL_ERROR);
+                            write_all(self.inner.as_mut(), &rst).await.map_err(|_| H2Error::Io)?;
+                            continue;
+                        }
                         self.streams[idx].send_window = next;
                     }
                 }

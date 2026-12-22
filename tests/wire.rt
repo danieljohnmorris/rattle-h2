@@ -2,20 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::tape::peer;
-use rattle_h2::core::{encode_frame, encode_settings, encode_window_update, ERR_CANCEL,
+use rattle_h2::core::{encode_frame, encode_settings, encode_window_update, encode_rst_stream, encode_goaway, ERR_CANCEL, ERR_FLOW_CONTROL_ERROR,
     FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
     FRAME_DATA, FRAME_HEADERS, FRAME_WINDOW_UPDATE, H2_CLIENT_PREFACE, SETTINGS_INITIAL_WINDOW_SIZE};
 use rattle_h2::hpack::HeaderField;
 use rattle_h2::{H2ClientConn, H2Error, H2Response, H2ServerConfig, H2ServerConn};
 
 #[partial] #[unconfined]
-async fn client_error(input: Vec<u8>, fail_write: bool, expected: H2Error) -> bool {
+async fn client_error(input: Vec<u8>, fail_at: usize, expected: H2Error) -> bool {
     let (io, out) = peer(input);
     let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
     if c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) { return false; }
-    out.lock().fail = fail_write;
+    out.lock().writes = 0;
+    out.lock().fail_at = fail_at;
     let Err(err) = c.recv_response().await else { return false; };
-    err == expected
+    err == expected && out.lock().writes == fail_at
 }
 
 #[partial] #[unconfined]
@@ -23,20 +24,25 @@ async fn frames() -> bool {
     let (io, _) = peer(Vec::new());
     let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
     if !matches!(c.recv_response().await, Ok(None)) { return false; }
-    if !client_error(vec![0u8; 8], false, H2Error::Io).await { return false; }
-    if !client_error(encode_settings(&[]), true, H2Error::Io).await { return false; }
-    if !client_error(encode_frame(FRAME_DATA, 0, 1, b"a"), true, H2Error::Io).await { return false; }
-    if !client_error(encode_frame(FRAME_DATA, 0, 0, b"a"), false, H2Error::ProtocolError).await { return false; }
-    if !client_error(encode_window_update(0, 0), false, H2Error::ProtocolError).await { return false; }
-    if !client_error(encode_window_update(0, 0x7fff_ffff), false, H2Error::FlowControlError).await { return false; }
-    for n in [3usize, 5] {
-        if !client_error(encode_frame(FRAME_WINDOW_UPDATE, 0, 0, &vec![1u8; n]), false, H2Error::FrameSizeError).await { return false; }
+    if !client_error(vec![0u8; 8], 0, H2Error::Io).await { return false; }
+    if !client_error(encode_settings(&[]), 1, H2Error::Io).await { return false; }
+    for write in [1usize, 2] {
+        if !client_error(encode_frame(FRAME_DATA, 0, 1, b"a"), write, H2Error::Io).await { return false; }
     }
-    if !client_error(encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0]), false, H2Error::ProtocolError).await { return false; }
+    for id in [0u32, 2, 3] {
+        if !client_error(encode_frame(FRAME_DATA, 0, id, b"a"), 0, H2Error::ProtocolError).await { return false; }
+    }
+    if !client_error(encode_frame(FRAME_DATA, FLAG_PADDED, 3, &[2, 0]), 0, H2Error::ProtocolError).await { return false; }
+    if !client_error(encode_window_update(0, 0), 0, H2Error::ProtocolError).await { return false; }
+    if !client_error(encode_window_update(0, 0x7fff_ffff), 0, H2Error::FlowControlError).await { return false; }
+    for n in [3usize, 5] {
+        if !client_error(encode_frame(FRAME_WINDOW_UPDATE, 0, 0, &vec![1u8; n]), 0, H2Error::FrameSizeError).await { return false; }
+    }
+    if !client_error(encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0]), 0, H2Error::ProtocolError).await { return false; }
     let head = encode_frame(FRAME_HEADERS, FLAG_PADDED | FLAG_PRIORITY, 1, &[1, 0, 0, 0, 0, 1, 0]);
     let mut wrong = head.clone();
     wrong.extend_from_slice(&encode_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 3, &[0x88]));
-    if !client_error(wrong, false, H2Error::ProtocolError).await { return false; }
+    if !client_error(wrong, 0, H2Error::ProtocolError).await { return false; }
     let mut input = head;
     input.extend_from_slice(&encode_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, &[0x88]));
     input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_PADDED | FLAG_END_STREAM, 1, b"\x02ok\x00\x00"));
@@ -79,15 +85,44 @@ async fn credit(reduced: bool) -> bool {
     input.extend_from_slice(&encode_settings(&[]));
     input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x82, 0x86, 0x84]));
     input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 3, &[0x83, 0x86, 0x84]));
-    if reduced { input.extend_from_slice(&encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 2)])); }
+    if reduced {
+        input.extend_from_slice(&encode_window_update(3, 1));
+        input.extend_from_slice(&encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 2)]));
+    }
     input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 3, b"x"));
     let (io, out) = peer(input);
     let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
     if !matches!(s.next_request().await, Ok(Some(_))) || s.send_response(1, H2Response::new(200, Vec::new(), vec![0u8; first])).await.is_err()
         || !matches!(s.next_request().await, Ok(Some(_))) { return false; }
     out.lock().bytes.clear();
-    if s.send_response(3, H2Response::ok_text("abc")).await != Err(H2Error::FlowControlError) || !out.lock().bytes.is_empty() { return false; }
-    s.send_response(3, H2Response::ok_text("ab")).await.is_ok() && !out.lock().bytes.is_empty()
+    let over = if reduced { "abcd" } else { "abc" };
+    let exact = if reduced { "abc" } else { "ab" };
+    if s.send_response(3, H2Response::ok_text(over)).await != Err(H2Error::FlowControlError) || !out.lock().bytes.is_empty() { return false; }
+    s.send_response(3, H2Response::ok_text(exact)).await.is_ok() && !out.lock().bytes.is_empty()
+}
+
+#[partial] #[unconfined]
+async fn overflow(setting: bool, fail_reset: bool) -> bool {
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x82, 0x86, 0x84]));
+    input.extend_from_slice(&encode_window_update(1, 0x7fff_ffff - 65535));
+    if setting { input.extend_from_slice(&encode_settings(&[(SETTINGS_INITIAL_WINDOW_SIZE, 65536)])); }
+    else { input.extend_from_slice(&encode_window_update(1, 1)); }
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &[0x82, 0x86, 0x84]));
+    let (io, out) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    if !matches!(s.next_request().await, Ok(Some(_))) { return false; }
+    out.lock().bytes.clear();
+    out.lock().writes = 0;
+    if fail_reset { out.lock().fail_at = 1; return matches!(s.next_request().await, Err(H2Error::Io)); }
+    if setting {
+        return matches!(s.next_request().await, Err(H2Error::FlowControlError)) && out.lock().bytes == encode_goaway(1, ERR_FLOW_CONTROL_ERROR);
+    }
+    let Ok(Some(next)) = s.next_request().await else { return false; };
+    if next.stream_id != 3 || out.lock().bytes != encode_rst_stream(1, ERR_FLOW_CONTROL_ERROR) { return false; }
+    s.send_response(1, H2Response::ok_text("late")).await == Err(H2Error::ProtocolError)
+        && s.send_response(3, H2Response::ok_text("ok")).await.is_ok()
 }
 
 #[partial]
@@ -127,5 +162,8 @@ pub async fn check() -> bool {
     if !reset().await { println!("reset accounting failed"); return false; }
     if !credit(true).await { println!("stream credit failed"); return false; }
     if !credit(false).await { println!("connection credit failed"); return false; }
+    if !overflow(false, false).await || !overflow(false, true).await || !overflow(true, false).await {
+        println!("window overflow scope failed"); return false;
+    }
     headers().await
 }

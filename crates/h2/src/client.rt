@@ -250,7 +250,9 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 continue;
             }
             if hdr.frame_type == FRAME_DATA {
-                if hdr.stream_id == 0 { return Err(H2Error::ProtocolError); }
+                // Push is disabled and the client opens consecutive odd IDs.
+                if hdr.stream_id % 2 == 0 || hdr.stream_id > self.last_stream_id { return Err(H2Error::ProtocolError); }
+                let Some(data) = strip_data_padding(hdr.flags, &payload) else { return Err(H2Error::ProtocolError); };
                 let len32 = (payload.len() & 0xffff_ffff) as u32;
                 let cw = window_consume(self.conn_recv_window, len32);
                 if cw.ok == 0 { return Err(H2Error::FlowControlError); }
@@ -260,7 +262,6 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 }
                 if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
                     if idx < self.streams.len() {
-                        let Some(data) = strip_data_padding(hdr.flags, &payload) else { return Err(H2Error::ProtocolError); };
                         if len32 > 0 && (hdr.flags & FLAG_END_STREAM) == 0 {
                             write_all(self.inner.as_mut(), &encode_window_update(hdr.stream_id, len32)).await.map_err(|_| H2Error::Io)?;
                         }

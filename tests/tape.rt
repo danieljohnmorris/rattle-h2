@@ -8,12 +8,12 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 #[derive(Drop)]
-pub struct Output { pub bytes: Vec<u8>, pub fail: bool }
+pub struct Output { pub bytes: Vec<u8>, pub writes: usize, pub fail_at: usize }
 #[derive(Drop)]
 pub struct Tape { input: Vec<u8>, at: usize, output: Arc<Mutex<Output>> }
 
 pub fn peer(input: Vec<u8>) -> (Tape, Arc<Mutex<Output>>) {
-    let output = Arc::new(Mutex::new(Output { bytes: Vec::new(), fail: false }));
+    let output = Arc::new(Mutex::new(Output { bytes: Vec::new(), writes: 0, fail_at: 0 }));
     (Tape { input, at: 0, output: output.clone() }, output)
 }
 
@@ -31,7 +31,8 @@ impl AsyncWrite for Tape {
     #[partial] #[unconfined]
     fn poll_write(&pin mut self, _cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let mut out = self.output.lock();
-        if out.fail { return Poll::Ready(Err(io::Error::from(io::ErrorKind::Other))); }
+        out.writes += 1;
+        if out.writes == out.fail_at { return Poll::Ready(Err(io::Error::from(io::ErrorKind::Other))); }
         out.bytes.extend_from_slice(bytes);
         Poll::Ready(Ok(bytes.len()))
     }
