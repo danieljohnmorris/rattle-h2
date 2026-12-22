@@ -60,6 +60,8 @@ python3 scripts/ci_check.py
 python3 scripts/prove.py --negative
 python3 scripts/build.py tests/test_h2_async.rt --with-tls -o build/test_h2_async-arm64-macos
 ./build/test_h2_async-arm64-macos
+bash scripts/test_entropy.sh
+python3 scripts/test_prove.py
 python3 scripts/build.py examples/h2_interop/src/main.rt --with-tls -o build/h2_interop-arm64-macos
 # Use an HTTP/2 + TLS 1.3 build, for example Homebrew curl:
 CURL_BIN="$(brew --prefix curl)/bin/curl" bash scripts/test_curl_interop.sh
@@ -68,5 +70,11 @@ CURL_BIN="$(brew --prefix curl)/bin/curl" bash scripts/test_curl_interop.sh
 Use `--target aarch64-linux` or `--target x86_64-linux` with `build.py` and a distinct output path for Linux. Run the resulting binaries on the corresponding Linux host. The proof driver emits three executables and runs only the macOS one. Cross-compiling is not runtime verification.
 
 The [standalone AnTT model](crates/core/tests/verify_h2_core.rt) checks selected state transitions, stream IDs, window arithmetic, reset budgets, table accounting and WebSocket control-frame bounds. Its definitions are separate from [production helpers](crates/core/src/fsm.rt). It does **not** prove the runtime, wire codec, TLS, compiler backend or RFC conformance. [Runtime tests](tests/test_h2_async.rt) cover RFC vectors, 16 pipelined streams, trailers, window refusal, GOAWAY, certificate pinning, ALPN, WebSocket and seeded simulation. The curl test requires HTTP/2 support (`curl -V`); `-k` disables trust checks only for this self-signed loopback test.
+
+The HPACK tables and test vector come from [RFC 7541, Appendices A, B and C](https://www.rfc-editor.org/rfc/rfc7541). Retain this notice with distributions that include them:
+
+Copyright (c) 2015 IETF Trust and the persons identified as authors of the code. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, is permitted pursuant to, and subject to the license terms contained in, the Revised BSD License set forth in Section 4.c of the IETF Trust’s Legal Provisions Relating to IETF Documents (https://trustee.ietf.org/license-info).
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)
