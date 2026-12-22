@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   manifests-and-budgets:
     runs-on: ubuntu-latest
@@ -19,4 +22,34 @@ jobs:
       - name: Validate scripts syntax
         run: |
           python3 -m py_compile scripts/build.py scripts/prove.py scripts/ci_check.py
+          bash -n scripts/fetch_deps.sh
           bash -n scripts/test_curl_interop.sh
+
+  runtime-and-model:
+    # Use standard public macOS runners only. Run locally for private checkouts.
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch pinned sources and Apple Silicon compiler
+        run: bash scripts/fetch_deps.sh "$RUNNER_TEMP/deps"
+      - name: Ensure curl supports HTTP/2 and TLS 1.3
+        run: test -x "$(brew --prefix curl)/bin/curl" || brew install curl
+      - name: Check standalone model, runtime and curl interoperability
+        run: |
+          export RATTLE_ROOT="$RUNNER_TEMP/deps/rattle"
+          export RATTLE_ASYNC_ROOT="$RUNNER_TEMP/deps/rattle-async"
+          export RATTLE_TLS_ROOT="$RUNNER_TEMP/deps/rattle-tls"
+          python3 scripts/prove.py --negative
+          python3 scripts/build.py examples/roundtrip.rt -o build/roundtrip
+          ./build/roundtrip
+          python3 scripts/build.py tests/test_h2_async.rt --with-tls -o build/test_h2_async-arm64-macos
+          ./build/test_h2_async-arm64-macos
+          python3 scripts/build.py examples/h2_interop/src/main.rt --with-tls -o build/h2_interop-arm64-macos
+          CURL_BIN="$(brew --prefix curl)/bin/curl" bash scripts/test_curl_interop.sh

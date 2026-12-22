@@ -4,7 +4,6 @@
 """CI guardrail checker for `rattle-h2`."""
 
 import json
-import sys
 import tomllib
 from pathlib import Path
 
@@ -20,7 +19,7 @@ def main() -> int:
 
     seed = tomllib.loads((ROOT / "Seed.toml").read_text(encoding="utf-8"))
     ver = seed["seed"]["version"]
-    for rel in ["Seed.toml", "Shed.toml", "Rattle.toml", "maraca.toml", "snekpm.toml",
+    for rel in ["Seed.toml", "Shed.toml", "Rattle.toml", "snekpm.toml",
                 "crates/core/Seed.toml", "crates/hpack/Seed.toml", "crates/h2/Seed.toml"]:
         p = ROOT / rel
         if not p.exists():
@@ -28,16 +27,22 @@ def main() -> int:
             return 1
         d = tomllib.loads(p.read_text(encoding="utf-8"))
         mv = d.get("seed", d.get("package", {})).get("version")
-        assert mv == ver, f"{rel} version {mv} != {ver}"
+        if mv != ver:
+            raise SystemExit(f"{rel} version {mv} != {ver}")
+        if rel == "crates/h2/Seed.toml" and d != seed:
+            raise SystemExit("Root and library Seed.toml disagree")
+        if rel == "snekpm.toml" and d["proof"]["proved"] is not False:
+            raise SystemExit("Runtime crates are not formally proved")
     rb = json.loads((ROOT / "rattlebell.json").read_text(encoding="utf-8"))
-    assert rb["proof"]["proved"] is True and rb["proof"]["axioms"] == [] and rb["version"] == ver
+    if rb["proof"]["proved"] is not False or rb["proof"]["axioms"] or rb["version"] != ver:
+        raise SystemExit("Incorrect rattlebell version or runtime proof declaration")
 
     total = 0
     for c in CRATES:
         src_dir = ROOT / "crates" / c / "src"
         loc = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in src_dir.rglob("*.rt"))
         total += loc
-        print(f"[ci] PASS: crates/{c:<6} {loc:>4} / 1000 LOC")
+        print(f"[ci] crates/{c:<6} {loc:>4} / 1000 LOC")
         if loc > 1000:
             print(f"FAIL: crates/{c} exceeds 1000 LOC ({loc})")
             return 1
