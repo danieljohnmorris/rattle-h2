@@ -4,6 +4,7 @@
 """AnTT proof driver + 6-mutation negative test suite for `rattle_h2_core`."""
 
 import argparse
+import contextlib
 import os
 import signal
 import subprocess
@@ -68,12 +69,17 @@ def run_prove(src: Path, proofs: Path, out: Path, target: str, *, timeout: int =
                           text=True, start_new_session=True) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # The wrapper launches compiler workers that also write to the proof cache.
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.communicate()
+        except BaseException:
+            # Also clean up on Ctrl-C and termination. Workers share the proof cache.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
             raise
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main() -> int:
@@ -133,4 +139,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     raise SystemExit(main())
