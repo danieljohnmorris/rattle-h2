@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rattle RFC 6455 WebSocket stream (`WebSocketStream<S>`) with built-in SHA-1 & Base64
-//! for `Sec-WebSocket-Accept` handshake and AnTT-proved frame validation (`ws_validate_frame`).
+//! for the `Sec-WebSocket-Accept` handshake and control-frame validation.
 
 use rattle_async_core::traits::{AsyncRead, AsyncWrite, read, write_all};
 use rattle_h2_core::frame::{
@@ -111,7 +111,6 @@ pub struct WebSocketStream<S> {
     inner: Pin<Box<S>>,
     rx_buf: Vec<u8>,
     is_server: bool,
-    mask_ctr: u32,
 }
 
 #[partial] fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -197,18 +196,20 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
         write_all(inner.as_mut(), resp.as_bytes()).await?;
         let mut rem = Vec::new();
         if hdr_end < buf.len() { rem.extend_from_slice(&buf[hdr_end..]); }
-        Ok(WebSocketStream { inner, rx_buf: rem, is_server: true, mask_ctr: 1 })
+        Ok(WebSocketStream { inner, rx_buf: rem, is_server: true })
     }
 
     /// Complete RFC 6455 HTTP/1.1 client Upgrade handshake over any async stream `S`.
-    #[partial] pub async fn connect(stream: S, host: &str, path: &str) -> io::Result<WebSocketStream<S>> {
+    #[partial] #[unconfined] pub async fn connect(stream: S, host: &str, path: &str) -> io::Result<WebSocketStream<S>> {
         let mut inner = Box::pin(stream);
-        let client_key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let expected_accept = ws_accept_key(client_key);
+        let mut nonce = [0u8; 16];
+        if std::os::linux::getrandom(&mut nonce, 0) != 16 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+        let client_key = base64_encode(&nonce);
+        let expected_accept = ws_accept_key(&client_key);
         let mut req = String::from("GET ");
         req.push_str(path); req.push_str(" HTTP/1.1\r\nHost: "); req.push_str(host);
         req.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
-        req.push_str(client_key); req.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        req.push_str(&client_key); req.push_str("\r\nSec-WebSocket-Version: 13\r\n\r\n");
         write_all(inner.as_mut(), req.as_bytes()).await?;
 
         let mut buf: Vec<u8> = Vec::new();
@@ -229,27 +230,25 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
         if got_accept != expected_accept { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
         let mut rem = Vec::new();
         if hdr_end < buf.len() { rem.extend_from_slice(&buf[hdr_end..]); }
-        Ok(WebSocketStream { inner, rx_buf: rem, is_server: false, mask_ctr: 0x37fa_213d })
+        Ok(WebSocketStream { inner, rx_buf: rem, is_server: false })
     }
 
-    fn next_mask(&mut self) -> Option<[u8; 4]> {
-        if self.is_server { return None; }
-        self.mask_ctr = self.mask_ctr.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        Some(self.mask_ctr.to_be_bytes())
-    }
-
-    #[partial] async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let mask = self.next_mask();
+    #[partial] #[unconfined] async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        let mask = if self.is_server { None } else {
+            let mut key = [0u8; 4];
+            if std::os::linux::getrandom(&mut key, 0) != 4 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+            Some(key)
+        };
         let bytes = encode_ws_frame(opcode, true, payload, mask)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         write_all(self.inner.as_mut(), &bytes).await
     }
 
-    #[partial] pub async fn send_text(&mut self, text: &str) -> io::Result<()> { self.send_frame(WS_OP_TEXT, text.as_bytes()).await }
-    #[partial] pub async fn send_binary(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_BINARY, data).await }
-    #[partial] pub async fn send_ping(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_PING, data).await }
-    #[partial] pub async fn send_pong(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_PONG, data).await }
-    #[partial] pub async fn send_close(&mut self) -> io::Result<()> { self.send_frame(WS_OP_CLOSE, &[]).await }
+    #[partial] #[unconfined] pub async fn send_text(&mut self, text: &str) -> io::Result<()> { self.send_frame(WS_OP_TEXT, text.as_bytes()).await }
+    #[partial] #[unconfined] pub async fn send_binary(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_BINARY, data).await }
+    #[partial] #[unconfined] pub async fn send_ping(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_PING, data).await }
+    #[partial] #[unconfined] pub async fn send_pong(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_PONG, data).await }
+    #[partial] #[unconfined] pub async fn send_close(&mut self) -> io::Result<()> { self.send_frame(WS_OP_CLOSE, &[]).await }
 
     #[partial] pub async fn recv_message(&mut self) -> io::Result<WsMessage> {
         let mut tmp = [0u8; 4096];

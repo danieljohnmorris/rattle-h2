@@ -1,15 +1,13 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
 
-//! Multiplexed async RFC 9113 HTTP/2 server (`H2ServerConn<S>`), calling AnTT-proved
-//! `rattle_h2_core::fsm` laws directly for stream state, stream-ID monotonicity,
-//! flow-control window math, and CVE-2023-44487 Rapid-Reset mitigation.
+//! Buffered multiplexed HTTP/2 server. See the separate model under core/tests.
 
-use rattle_async_core::traits::{AsyncRead, AsyncWrite, read_exact, write_all};
+use rattle_async_core::traits::{AsyncRead, AsyncWrite, read, read_exact, write_all};
 use rattle_h2_core::{
     DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE, DEFAULT_RAPID_RESET_LIMIT,
     ERR_ENHANCE_YOUR_CALM, ERR_FLOW_CONTROL_ERROR, ERR_FRAME_SIZE_ERROR, ERR_NO_ERROR,
-    ERR_PROTOCOL_ERROR, EV_RECV_DATA, EV_RECV_END_STREAM, EV_RECV_HEADERS, EV_RECV_RST,
+    ERR_PROTOCOL_ERROR, EV_RECV_DATA, EV_RECV_END_STREAM, EV_RECV_HEADERS,
     EV_SEND_DATA, EV_SEND_END_STREAM, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED,
     FLAG_PRIORITY, FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING,
     FRAME_PRIORITY, FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, FrameHeader,
@@ -89,7 +87,16 @@ pub struct H2ServerConn<S> {
     streams: Vec<ServerStream>,
 }
 
-fn strip_headers_padding_priority(flags: u8, payload: &[u8]) -> Option<&[u8]> {
+#[partial] pub(crate) async fn read_header<S: AsyncRead>(stream: &pin mut S) -> Result<Option<FrameHeader>, H2Error> {
+    let mut raw = [0u8; 9];
+    let n = read(&pin mut *stream, &mut raw).await.map_err(|_| H2Error::Io)?;
+    if n == 0 { return Ok(None); }
+    if n > raw.len() { return Err(H2Error::Io); }
+    read_exact(&pin mut *stream, &mut raw[n..]).await.map_err(|_| H2Error::Io)?;
+    Ok(Some(FrameHeader::decode(&raw)))
+}
+
+pub(crate) fn strip_headers_padding_priority(flags: u8, payload: &[u8]) -> Option<&[u8]> {
     let mut start = 0usize;
     let mut pad_len = 0usize;
     if (flags & FLAG_PADDED) != 0 {
@@ -104,7 +111,7 @@ fn strip_headers_padding_priority(flags: u8, payload: &[u8]) -> Option<&[u8]> {
     if start <= end && end <= payload.len() { Some(&payload[start..end]) } else { None }
 }
 
-fn strip_data_padding(flags: u8, payload: &[u8]) -> Option<&[u8]> {
+pub(crate) fn strip_data_padding(flags: u8, payload: &[u8]) -> Option<&[u8]> {
     if (flags & FLAG_PADDED) == 0 { return Some(payload); }
     if payload.is_empty() { return None; }
     let pad = payload[0] as usize;
@@ -164,9 +171,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
     }
 
     #[partial] async fn read_frame(&mut self) -> Result<Option<(FrameHeader, Vec<u8>)>, H2Error> {
-        let mut raw_hdr = [0u8; 9];
-        if read_exact(self.inner.as_mut(), &mut raw_hdr).await.is_err() { return Ok(None); }
-        let hdr = FrameHeader::decode(&raw_hdr);
+        let Some(hdr) = read_header(self.inner.as_mut()).await? else { return Ok(None); };
         if hdr.length > self.cfg.max_frame_size {
             let _ = write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_FRAME_SIZE_ERROR)).await;
             return Err(H2Error::FrameSizeError);
@@ -233,8 +238,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 }
                 if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
                     if idx < self.streams.len() {
-                        let st = stream_step(self.streams[idx].state, EV_RECV_RST);
-                        self.streams[idx].state = st.next_state;
+                        self.streams.swap_remove(idx);
                     }
                 }
                 continue;
@@ -336,12 +340,21 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
     }
 
     #[partial] pub async fn send_response_with_trailers(&mut self, stream_id: u32, resp: H2Response, trailers: &[HeaderField]) -> Result<(), H2Error> {
+        let Some(idx) = self.find_stream_mut(stream_id) else { return Err(H2Error::ProtocolError); };
+        if idx >= self.streams.len() { return Err(H2Error::ProtocolError); }
+        if resp.body.len() > self.conn_send_window as usize || resp.body.len() > self.streams[idx].send_window as usize {
+            return Err(H2Error::FlowControlError);
+        }
         let mut hdrs = Vec::with_capacity(resp.headers.len().saturating_add(2));
         hdrs.push(HeaderField::new(":status", &status_to_string(resp.status)));
         if trailers.is_empty() { hdrs.push(HeaderField::new("content-length", &usize_to_string(resp.body.len()))); }
         let mut hi = 0usize;
         while hi < resp.headers.len() { hdrs.push(resp.headers[hi].clone()); hi = hi.saturating_add(1); }
         let block = self.hpack_enc.encode(&hdrs);
+        let tblock = self.hpack_enc.encode(trailers);
+        if block.len() > self.peer_max_frame_size as usize || tblock.len() > self.peer_max_frame_size as usize {
+            return Err(H2Error::FrameSizeError);
+        }
         let hflags = FLAG_END_HEADERS | if resp.body.is_empty() && trailers.is_empty() { FLAG_END_STREAM } else { 0 };
         write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, hflags, stream_id, &block))
             .await.map_err(|_| H2Error::Io)?;
@@ -375,7 +388,6 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
             }
         }
         if !trailers.is_empty() {
-            let tblock = self.hpack_enc.encode(trailers);
             write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, &tblock))
                 .await.map_err(|_| H2Error::Io)?;
         }

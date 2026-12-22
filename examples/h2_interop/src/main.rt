@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Live HTTP/2 server for BOTH cleartext `curl --http2-prior-knowledge` (`h2c`) AND full encrypted
-//! `curl --http2 -k https://...` (`h2tls`, negotiating TLS 1.3 + ALPN `h2` over `rattle-tls v0.2.0`).
+//! `curl --http2 -k https://...` (`h2tls`, TLS 1.3 + ALPN `h2`). Local test identity only.
 
 use rattle_async::net::SocketAddrV4;
 use rattle_async::Runtime;
@@ -29,7 +29,8 @@ fn main() -> u8 {
     let Ok(rt) = Runtime::new_current_thread() else { return 1; };
     let ok = rt.block_on_with(|h| async move {
         let Ok(listener) = h.tcp_bind(SocketAddrV4::localhost(port)) else { return false; };
-        println!("READY:{port}");
+        let Ok(addr) = listener.local_addr() else { return false; };
+        println!("READY:{}", addr.port);
         let acceptor = TlsAcceptor::new(
             ServerConfig::self_signed_os_random([0x5au8; 32], "localhost").with_alpn_h2(),
         );
@@ -41,9 +42,15 @@ fn main() -> u8 {
                     println!("FAIL: TLS 1.3 accept failed");
                     return false;
                 };
-                println!("  [h2tls] cipher=0x{:04x} alpn={:?}", tls.negotiated_cipher(), tls.negotiated_alpn());
+                if tls.negotiated_alpn() != Some("h2") { return false; }
+                println!("  [h2tls] cipher=0x{:04x} alpn=h2", tls.negotiated_cipher());
                 let Ok(mut conn) = H2ServerConn::accept(tls, H2ServerConfig::default_config()).await else { return false; };
-                while let Ok(Some(req)) = conn.next_request().await {
+                loop {
+                    let req = match conn.next_request().await {
+                        Ok(Some(req)) => req,
+                        Ok(None) => break,
+                        Err(_) => return false,
+                    };
                     let mut body = String::from("RATTLE-HTTPS2-CURL-INTEROP-OK:");
                     body.push_str(&req.method);
                     body.push(':');
@@ -58,11 +65,16 @@ fn main() -> u8 {
                         vec![HeaderField::new("content-type", "text/plain"), HeaderField::new("x-server", "rattle-h2/0.2.0")],
                         body.into_bytes(),
                     );
-                    let _ = conn.send_response(req.stream_id, resp).await;
+                    if conn.send_response(req.stream_id, resp).await.is_err() { return false; }
                 }
             } else {
                 let Ok(mut conn) = H2ServerConn::accept(tcp, H2ServerConfig::default_config()).await else { return false; };
-                while let Ok(Some(req)) = conn.next_request().await {
+                loop {
+                    let req = match conn.next_request().await {
+                        Ok(Some(req)) => req,
+                        Ok(None) => break,
+                        Err(_) => return false,
+                    };
                     let mut body = String::from("RATTLE-H2-CURL-INTEROP-OK:");
                     body.push_str(&req.method);
                     body.push(':');
@@ -77,7 +89,7 @@ fn main() -> u8 {
                         vec![HeaderField::new("content-type", "text/plain"), HeaderField::new("x-server", "rattle-h2/0.2.0")],
                         body.into_bytes(),
                     );
-                    let _ = conn.send_response(req.stream_id, resp).await;
+                    if conn.send_response(req.stream_id, resp).await.is_err() { return false; }
                 }
             }
             served += 1;

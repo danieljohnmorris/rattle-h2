@@ -14,20 +14,31 @@ use rattle_h2::{
     H2ClientConn, H2Error, H2Response, H2ServerConfig, H2ServerConn, WebSocketStream, WsMessage,
     ws_accept_key,
 };
-use rattle_tls::{ClientConfig, ServerConfig, TlsAcceptor, TlsConnector};
+use rattle_tls::{ClientConfig, PinnedCertVerifier, ServerConfig, TlsAcceptor, TlsConnector};
+use std::sync::Arc;
+use rattle_h2::core::{FrameHeader, encode_frame, FRAME_DATA, FLAG_END_STREAM, window_consume, window_credit};
 
+#[partial]
 fn test_hpack_huffman_and_rfc6455_key() -> bool {
+    let raw = [0u8, 0, 3, 0, 1, 0, 0, 0, 1];
+    let hdr = FrameHeader::decode(&raw);
+    if hdr.length != 3 || hdr.stream_id != 1 || hdr.flags != FLAG_END_STREAM { return false; }
+    if encode_frame(FRAME_DATA, FLAG_END_STREAM, 1, b"abc").as_slice() != b"\x00\x00\x03\x00\x01\x00\x00\x00\x01abc" { return false; }
+    if window_consume(5, 6).ok != 0 || window_credit(5, 3).next_window != 8 { return false; }
     // 1. RFC 7541 Appendix C.4.1 Huffman vector: "www.example.com" -> f1e3 c2e5 f23a 6ba0 ab90 f4ff
     let mut dec = HpackCodec::new(4096);
-    let rfc_c41: [u8; 16] = [
-        0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a,
-        0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff, 0x82, 0x84,
+    let rfc_c41: [u8; 17] = [
+        0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5,
+        0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
     ];
     let Some(hdrs) = dec.decode(&rfc_c41) else { return false; };
-    if hdrs.len() != 3 { return false; }
-    if hdrs[0].name != ":authority" || hdrs[0].value != "www.example.com" { return false; }
-    if hdrs[1].name != ":method" || hdrs[1].value != "GET" { return false; }
+    if hdrs.len() != 4 { return false; }
+    if hdrs[0].name != ":method" || hdrs[0].value != "GET" { return false; }
+    if hdrs[1].name != ":scheme" || hdrs[1].value != "http" { return false; }
     if hdrs[2].name != ":path" || hdrs[2].value != "/" { return false; }
+    if hdrs[3].name != ":authority" || hdrs[3].value != "www.example.com" { return false; }
+    let mut enc = HpackCodec::new(4096);
+    if enc.encode(&hdrs[..3]).as_slice() != b"\x82\x86\x84" { return false; }
     // Verify dynamic table insertion & bounded eviction
     if dec.dyn_table.len() != 1 || dec.dyn_table.size() != 57 { return false; }
     dec.dyn_table.set_max_size(32);
@@ -66,16 +77,24 @@ fn main() -> u8 {
                     reply.push(':');
                     if let Ok(b) = String::from_utf8(req.body) { reply.push_str(&b); }
                 }
-                if conn.send_response(req.stream_id, H2Response::ok_text(&reply)).await.is_err() { return false; }
+                if served == 0 {
+                    let large = H2Response::new(200, Vec::new(), vec![0u8; 65536]);
+                    if !matches!(conn.send_response(req.stream_id, large).await, Err(H2Error::FlowControlError)) { return false; }
+                }
+                let trailers = [HeaderField::new("x-finished", "yes")];
+                if conn.send_response_with_trailers(req.stream_id, H2Response::ok_text(&reply), &trailers).await.is_err() { return false; }
                 served += 1;
             }
-            // Wait for client's GOAWAY cleanly so neither side writes into a closed Darwin socket!
-            let _ = conn.next_request().await;
-            true
+            if conn.shutdown_clean().await.is_err() { return false; }
+            matches!(conn.next_request().await, Ok(None))
         });
 
         let Ok(c1) = h.tcp_connect(a1).await else { return (false, false, false); };
         let Ok(mut cli1) = H2ClientConn::connect(c1).await else { return (false, false, false); };
+        let too_big = vec![0u8; 65536];
+        if !matches!(cli1.send_request("POST", "/large", "http", "localhost", &[], &too_big).await, Err(H2Error::FlowControlError)) {
+            return (false, false, false);
+        }
         // Pipeline all 16 concurrent streams before reading responses!
         let mut sids = Vec::new();
         let mut i = 0usize;
@@ -84,48 +103,58 @@ fn main() -> u8 {
             let method = if i % 2 == 0 { "POST" } else { "GET" };
             let body: &[u8] = if i % 2 == 0 { b"multiplex-body" } else { b"" };
             let Ok(sid) = cli1.send_request(method, path, "http", "localhost", &[], body).await else { return (false, false, false); };
+            if sid != (i as u32) * 2 + 1 { return (false, false, false); }
             sids.push(sid);
             i += 1;
         }
         let mut got = 0usize;
         while got < 16 {
             let Ok(Some((sid, resp))) = cli1.recv_response().await else { return (false, false, false); };
-            if resp.status != 200 || sid % 2 != 1 { return (false, false, false); }
-            let Ok(txt) = String::from_utf8(resp.body) else { return (false, false, false); };
-            if !txt.starts_with("h2:") { return (false, false, false); }
+            if resp.status != 200 || got >= sids.len() || sid != sids[got] { return (false, false, false); }
+            let expected = if got % 2 == 0 { "h2:POST:/echo:multiplex-body" } else { "h2:GET:/health" };
+            if resp.body.as_slice() != expected.as_bytes() || resp.headers.len() != 2
+                || resp.headers[0].name != "content-type" || resp.headers[0].value != "text/plain"
+                || resp.headers[1].name != "x-finished" || resp.headers[1].value != "yes" { return (false, false, false); }
             got += 1;
         }
-        let _ = cli1.send_goaway().await;
+        if !matches!(cli1.recv_response().await, Ok(None)) || cli1.last_goaway_error() != Some(0)
+            || cli1.send_goaway().await.is_err() { return (false, false, false); }
         drop(cli1);
         let h2_ok = srv1.await == Ok(true) && sids.len() == 16;
 
-        // 3. HTTP/2 over rattle-tls v0.1.0 TLS 1.3 (h2 over TLS 1.3!)
+        // Pin the ephemeral test server's leaf; do not disable certificate verification.
         let Ok(l2) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return (h2_ok, false, false); };
         let Ok(a2) = l2.local_addr() else { return (h2_ok, false, false); };
-        let acceptor = TlsAcceptor::new(ServerConfig::self_signed([0x99u8; 32], "h2.local", 401));
+        let scfg = ServerConfig::self_signed_os_random([0x99u8; 32], "h2.local").with_alpn_h2();
+        let pin = Arc::new(PinnedCertVerifier::from_leaf_der(scfg.cert_der.as_slice()));
+        let acceptor = TlsAcceptor::new(scfg);
         let srv2 = h.spawn(async move {
             let Ok((s, _)) = l2.accept().await else { return false; };
             let Ok(tls) = acceptor.accept(s).await else { return false; };
+            if tls.negotiated_alpn() != Some("h2") { return false; }
             let Ok(mut conn) = H2ServerConn::accept(tls, H2ServerConfig::default_config()).await else { return false; };
             let Ok(Some(req)) = conn.next_request().await else { return false; };
             if conn.send_response(req.stream_id, H2Response::ok_text("H2-OVER-TLS13-OK")).await.is_err() { return false; }
-            let _ = conn.next_request().await;
-            true
+            matches!(conn.next_request().await, Ok(None))
         });
         let Ok(c2) = h.tcp_connect(a2).await else { return (h2_ok, false, false); };
-        let Ok(tls2) = TlsConnector::new(ClientConfig::new("h2.local", 402)).connect(c2).await else { return (h2_ok, false, false); };
+        let cfg = ClientConfig::with_custom_verifier("h2.local", pin).with_alpn_h2_only();
+        let Ok(tls2) = TlsConnector::new(cfg).connect(c2).await else { return (h2_ok, false, false); };
+        if tls2.negotiated_alpn() != Some("h2") { return (h2_ok, false, false); }
         let Ok(mut cli2) = H2ClientConn::connect(tls2).await else { return (h2_ok, false, false); };
         let Ok(sid2) = cli2.send_request("GET", "/tls", "https", "h2.local", &[HeaderField::new("x-stack", "rattle")], &[]).await else { return (h2_ok, false, false); };
         let Ok(Some((got_sid, resp2))) = cli2.recv_response().await else { return (h2_ok, false, false); };
-        let _ = cli2.send_goaway().await;
+        if cli2.send_goaway().await.is_err() { return (h2_ok, false, false); }
         drop(cli2);
         let h2_tls_ok = srv2.await == Ok(true) && got_sid == sid2 && resp2.status == 200 && resp2.body.as_slice() == b"H2-OVER-TLS13-OK";
 
-        // 4. RFC 6455 WebSocket full upgrade + text/binary/ping-pong echo over AsyncTcpStream
+        // Pair the sockets before testing Upgrade: connect completion and the first
+        // write can race in the async 0.8.0 Darwin transport.
         let Ok(l3) = h.tcp_bind(SocketAddrV4::localhost(0)) else { return (h2_ok, h2_tls_ok, false); };
         let Ok(a3) = l3.local_addr() else { return (h2_ok, h2_tls_ok, false); };
+        let Ok(c3) = h.tcp_connect(a3).await else { return (h2_ok, h2_tls_ok, false); };
+        let Ok((s, _)) = l3.accept().await else { return (h2_ok, h2_tls_ok, false); };
         let srv3 = h.spawn(async move {
-            let Ok((s, _)) = l3.accept().await else { return false; };
             let Ok(mut ws) = WebSocketStream::accept(s).await else { return false; };
             let Ok(WsMessage::Text(t)) = ws.recv_message().await else { return false; };
             if t != "hello-rattle-ws" { return false; }
@@ -133,23 +162,22 @@ fn main() -> u8 {
             let Ok(WsMessage::Ping(p)) = ws.recv_message().await else { return false; };
             if ws.send_pong(&p).await.is_err() { return false; }
             let Ok(WsMessage::Close) = ws.recv_message().await else { return false; };
-            let _ = ws.send_close().await;
-            true
+            ws.send_close().await.is_ok()
         });
-        let Ok(c3) = h.tcp_connect(a3).await else { return (h2_ok, h2_tls_ok, false); };
         let Ok(mut cli3) = WebSocketStream::connect(c3, "localhost", "/ws").await else { return (h2_ok, h2_tls_ok, false); };
         if cli3.send_text("hello-rattle-ws").await.is_err() { return (h2_ok, h2_tls_ok, false); };
         let Ok(WsMessage::Text(reply3)) = cli3.recv_message().await else { return (h2_ok, h2_tls_ok, false); };
         if cli3.send_ping(b"ping-99").await.is_err() { return (h2_ok, h2_tls_ok, false); };
         let Ok(WsMessage::Pong(pong3)) = cli3.recv_message().await else { return (h2_ok, h2_tls_ok, false); };
-        let _ = cli3.send_close().await;
-        let _ = cli3.recv_message().await;
+        if cli3.send_close().await.is_err() || !matches!(cli3.recv_message().await, Ok(WsMessage::Close)) {
+            return (h2_ok, h2_tls_ok, false);
+        }
         let ws_ok = srv3.await == Ok(true) && reply3 == "echo-rattle-ws" && pong3.as_slice() == b"ping-99";
 
         (h2_ok, h2_tls_ok, ws_ok)
     });
     let elapsed_ms = monotonic_now_ms().saturating_sub(t0);
-    println!("  [2/4] 16-stream multiplexed HTTP/2 + h2-over-TLS1.3 + RFC 6455 WebSocket PASS ({elapsed_ms} ms, h2={h2_ok}, h2_tls={h2_tls_ok}, ws={ws_ok})");
+    println!("  [2/4] 16 streams + trailers + GOAWAY, TLS 1.3 ALPN h2, WebSocket ({elapsed_ms} ms, h2={h2_ok}, h2_tls={h2_tls_ok}, ws={ws_ok})");
     if !(h2_ok && h2_tls_ok && ws_ok) { return 1; }
 
     // 5. SimCluster deterministic CVE-2023-44487 Rapid-Reset attack rejection + flow-control test!
@@ -195,7 +223,7 @@ fn main() -> u8 {
         srv_ok && got_goaway
     });
     let sim_ms = monotonic_now_ms().saturating_sub(t1);
-    println!("  [3/4] SimCluster CVE-2023-44487 Rapid-Reset -> GOAWAY(ENHANCE_YOUR_CALM=0xb) PASS (wall={sim_ms} ms, ok={sim_ok})");
+    println!("  [3/4] SimCluster reset budget -> GOAWAY (wall={sim_ms} ms, ok={sim_ok})");
     if !sim_ok { return 1; }
     println!("  [4/4] ALL rattle-h2 async + TLS 1.3 + WebSocket + SimCluster Rapid-Reset suites PASS!");
     0
