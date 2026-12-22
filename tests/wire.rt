@@ -64,7 +64,12 @@ async fn reset() -> bool {
         || c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(3) { return false; }
     out.lock().bytes.clear();
     let Ok(Some((3, reply))) = c.recv_response().await else { return false; };
-    reply.status == 200 && out.lock().bytes == encode_window_update(0, 4)
+    if reply.status != 200 || out.lock().bytes != encode_window_update(0, 4) { return false; }
+    let (io, out) = peer(encode_frame(FRAME_DATA, FLAG_PADDED, 1, &[2, 0]));
+    let Ok(mut c) = H2ClientConn::connect(io).await else { return false; };
+    if c.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) || c.send_rst_stream(1, ERR_CANCEL).await.is_err() { return false; }
+    out.lock().bytes.clear();
+    matches!(c.recv_response().await, Err(H2Error::ProtocolError)) && out.lock().bytes.is_empty()
 }
 
 #[partial] #[unconfined]
@@ -125,6 +130,49 @@ async fn overflow(setting: bool, fail_reset: bool) -> bool {
         && s.send_response(3, H2Response::ok_text("ok")).await.is_ok()
 }
 
+#[partial] #[unconfined]
+async fn late_request_data(fail_credit: bool) -> bool {
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
+    input.extend_from_slice(&encode_window_update(1, 0x7fff_ffff));
+    input.extend_from_slice(&encode_frame(FRAME_DATA, 0, 1, b"late"));
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM | FLAG_PADDED, 1, &[1, b'x', 0]));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 3, &[0x82, 0x86, 0x84]));
+    let (io, out) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    out.lock().bytes.clear();
+    out.lock().writes = 0;
+    if fail_credit { out.lock().fail_at = 3; return matches!(s.next_request().await, Err(H2Error::Io)); }
+    let Ok(Some(req)) = s.next_request().await else { return false; };
+    let mut expected = rattle_h2::core::encode_settings_ack();
+    expected.extend_from_slice(&encode_rst_stream(1, ERR_FLOW_CONTROL_ERROR));
+    expected.extend_from_slice(&encode_window_update(0, 4));
+    expected.extend_from_slice(&encode_window_update(0, 3));
+    if req.stream_id != 3 || !req.body.is_empty() || out.lock().bytes != expected { return false; }
+    s.send_response(3, H2Response::ok_text("ok")).await.is_ok()
+}
+
+// One turn past the documented history limit: the second ID is still
+// remembered; the first must no longer be treated as locally reset.
+#[partial] #[unconfined]
+async fn reset_history() -> bool {
+    let mut input = H2_CLIENT_PREFACE.to_vec();
+    input.extend_from_slice(&encode_settings(&[]));
+    for n in 0u32..129 {
+        let id = 2 * n + 1;
+        input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, id, &[0x83, 0x86, 0x84]));
+        input.extend_from_slice(&encode_window_update(id, 0x7fff_ffff));
+    }
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 3, b"ok"));
+    input.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 259, &[0x82, 0x86, 0x84]));
+    input.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 1, b"old"));
+    let (io, _) = peer(input);
+    let Ok(mut s) = H2ServerConn::accept(io, H2ServerConfig::default_config()).await else { return false; };
+    let Ok(Some(req)) = s.next_request().await else { return false; };
+    req.stream_id == 259 && matches!(s.next_request().await, Err(H2Error::ProtocolError))
+}
+
 #[partial]
 fn field(n: usize) -> HeaderField {
     let value = String::from_utf8(vec![b'x'; n]).unwrap();
@@ -165,5 +213,7 @@ pub async fn check() -> bool {
     if !overflow(false, false).await || !overflow(false, true).await || !overflow(true, false).await {
         println!("window overflow scope failed"); return false;
     }
+    if !late_request_data(false).await || !late_request_data(true).await { println!("late request DATA failed"); return false; }
+    if !reset_history().await { println!("reset history failed"); return false; }
     headers().await
 }

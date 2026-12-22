@@ -85,6 +85,9 @@ pub struct H2ServerConn<S> {
     peer_max_frame_size: u32,
     rapid_resets: u32,
     streams: Vec<ServerStream>,
+    // Only remember IDs, never the buffered contents of locally reset requests.
+    reset_ids: Vec<u32>,
+    reset_slot: usize,
 }
 
 #[partial] pub(crate) async fn read_header<S: AsyncRead>(stream: &pin mut S) -> Result<Option<FrameHeader>, H2Error> {
@@ -155,6 +158,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
             last_stream_id: 0, conn_recv_window: DEFAULT_INITIAL_WINDOW,
             conn_send_window: DEFAULT_INITIAL_WINDOW, peer_initial_window: DEFAULT_INITIAL_WINDOW,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE, rapid_resets: 0, streams: Vec::new(),
+            reset_ids: Vec::new(), reset_slot: 0,
         })
     }
 
@@ -234,6 +238,11 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                         let next = self.streams[idx].send_window + inc as i64;
                         if next > MAX_WINDOW_SIZE as i64 {
                             self.streams.swap_remove(idx);
+                            if self.reset_ids.len() < 128 { self.reset_ids.push(hdr.stream_id); }
+                            else {
+                                self.reset_ids[self.reset_slot] = hdr.stream_id;
+                                self.reset_slot = (self.reset_slot + 1) % 128;
+                            }
                             let rst = encode_rst_stream(hdr.stream_id, ERR_FLOW_CONTROL_ERROR);
                             write_all(self.inner.as_mut(), &rst).await.map_err(|_| H2Error::Io)?;
                             continue;
@@ -305,35 +314,34 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 continue;
             }
             if hdr.frame_type == FRAME_DATA {
-                let Some(idx) = self.find_stream_mut(hdr.stream_id) else { return Err(H2Error::ProtocolError); };
+                let Some(data) = strip_data_padding(hdr.flags, &payload) else { return Err(H2Error::ProtocolError); };
+                let len32 = hdr.length;
+                let Some(idx) = self.find_stream_mut(hdr.stream_id) else {
+                    if !self.reset_ids.iter().any(|id| *id == hdr.stream_id) { return Err(H2Error::ProtocolError); }
+                    if len32 > self.conn_recv_window {
+                        self.send_goaway(ERR_FLOW_CONTROL_ERROR).await?;
+                        return Err(H2Error::FlowControlError);
+                    }
+                    if len32 > 0 {
+                        write_all(self.inner.as_mut(), &encode_window_update(0, len32)).await.map_err(|_| H2Error::Io)?;
+                    }
+                    continue;
+                };
                 if idx >= self.streams.len() { return Err(H2Error::ProtocolError); }
                 let dstep = stream_step(self.streams[idx].state, EV_RECV_DATA);
                 if dstep.ok == 0 {
                     let _ = write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_PROTOCOL_ERROR)).await;
                     return Err(H2Error::ProtocolError);
                 }
-                let len32 = (payload.len() & 0xffff_ffff) as u32;
-                let cw = window_consume(self.conn_recv_window, len32);
-                let sw = window_consume(self.streams[idx].recv_window, len32);
-                if cw.ok == 0 || sw.ok == 0 {
-                    let _ = write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_FLOW_CONTROL_ERROR)).await;
+                if len32 > self.conn_recv_window || len32 > self.streams[idx].recv_window {
+                    self.send_goaway(ERR_FLOW_CONTROL_ERROR).await?;
                     return Err(H2Error::FlowControlError);
                 }
-                self.conn_recv_window = cw.next_window;
-                self.streams[idx].recv_window = sw.next_window;
+                // This buffered receiver returns all credit before reading the next frame.
                 if len32 > 0 {
-                    let c_refill = window_credit(self.conn_recv_window, len32);
-                    let s_refill = window_credit(self.streams[idx].recv_window, len32);
-                    if c_refill.ok == 1 {
-                        self.conn_recv_window = c_refill.next_window;
-                        write_all(self.inner.as_mut(), &encode_window_update(0, len32)).await.map_err(|_| H2Error::Io)?;
-                    }
-                    if s_refill.ok == 1 {
-                        self.streams[idx].recv_window = s_refill.next_window;
-                        write_all(self.inner.as_mut(), &encode_window_update(hdr.stream_id, len32)).await.map_err(|_| H2Error::Io)?;
-                    }
+                    write_all(self.inner.as_mut(), &encode_window_update(0, len32)).await.map_err(|_| H2Error::Io)?;
+                    write_all(self.inner.as_mut(), &encode_window_update(hdr.stream_id, len32)).await.map_err(|_| H2Error::Io)?;
                 }
-                let Some(data) = strip_data_padding(hdr.flags, &payload) else { return Err(H2Error::ProtocolError); };
                 self.streams[idx].body.extend_from_slice(data);
                 if (hdr.flags & FLAG_END_STREAM) != 0 {
                     let estep = stream_step(self.streams[idx].state, EV_RECV_END_STREAM);
@@ -398,13 +406,9 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
             write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, &tblock))
                 .await.map_err(|_| H2Error::Io)?;
         }
-        if let Some(idx) = self.find_stream_mut(stream_id) {
-            if idx < self.streams.len() {
-                let es = stream_step(self.streams[idx].state, EV_SEND_END_STREAM);
-                self.streams[idx].state = es.next_state;
-                if self.streams[idx].state == S_CLOSED { self.streams.swap_remove(idx); }
-            }
-        }
+        let es = stream_step(self.streams[idx].state, EV_SEND_END_STREAM);
+        self.streams[idx].state = es.next_state;
+        if es.next_state == S_CLOSED { self.streams.swap_remove(idx); }
         Ok(())
     }
 
