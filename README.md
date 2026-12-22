@@ -1,104 +1,72 @@
-<p align="center">
-  <img src="docs/assets/banner.svg" alt="rattle-h2 — Pure-Rattle, AnTT-verified HTTP/2 (RFC 9113) + WebSocket (RFC 6455)" width="100%">
-</p>
+# rattle-h2
 
-<p align="center">
-  <a href="https://danieljohnmorris.github.io/rattle-h2/"><img src="https://img.shields.io/badge/docs-rattle--h2-C25120?style=flat-square" alt="Documentation"></a>
-  <a href="https://maraca.dev"><img src="https://img.shields.io/badge/maraca.dev-VERIFIED%3A%20yes-1B6B4A?style=flat-square" alt="maraca.dev VERIFIED: yes"></a>
-  <img src="https://img.shields.io/badge/AnTT-0%20axioms%20%C2%B7%200%20holes-15181C?style=flat-square" alt="AnTT 0 axioms 0 holes">
-  <img src="https://img.shields.io/badge/CVE--2023--44487-Rapid--Reset%20Proved-1B6B4A?style=flat-square" alt="CVE-2023-44487 Rapid-Reset Proved">
-  <img src="https://img.shields.io/badge/curl%20--http2-live%20interop-1B6B4A?style=flat-square" alt="curl --http2 live interop">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555?style=flat-square" alt="Apache-2.0"></a>
-</p>
+Use an existing asynchronous byte stream to send or serve HTTP/2 requests in Rattle. You supply the transport and executor. This library handles framing, stream IDs, HPACK and buffered messages, not routing, middleware or connection pooling. It is a community project, not an official Rattle distribution.
 
-# `rattle-h2`
+`H2ClientConn<S>` and `H2ServerConn<S>` require `S: AsyncRead + AsyncWrite + Drop` from [rattle_async_core](https://github.com/danieljohnmorris/rattle-async/tree/v0.8.0/crates/core). TCP, deterministic simulated streams and [rattle-tls](https://github.com/danieljohnmorris/rattle-tls) are examples. No dependency on a specific executor or on TLS in the protocol crate. These are Rattle traits, not Rust's Tokio traits.
 
-**Pure-Rattle, zero-C, zero-`unsafe`, AnTT-verified multiplexed HTTP/2 (RFC 9113) + HPACK (RFC 7541) + WebSocket (RFC 6455) built on [`rattle-async`](https://github.com/danieljohnmorris/rattle-async) and [`rattle-tls`](https://github.com/danieljohnmorris/rattle-tls) — with live `curl --http2` (`nghttp2`) wire interoperability.**
+Choose this library for small multiplexed exchanges, especially when you want the same code on simulated and real streams. Choose a framework for routing or a streaming implementation for large transfers. This is not a complete RFC 9113 implementation.
 
-Every RFC 9113 stream state transition, stream-ID monotonicity check, 31-bit flow-control window calculation, **CVE-2023-44487 Rapid-Reset budget cap**, HPACK bounded dynamic-table invariant, and RFC 6455 WebSocket control-frame bound is formally proved in **AnTT** with **`0 axioms`, `0 holes`**, verified across `arm64-macos`, `aarch64-linux` (`FROM scratch`, `0` LSE opcodes), and `x86_64-linux`, and **called directly from the live runtime protocol code**.
+## Run a client and server
 
----
-
-## Install (`maraca.dev`)
+From the source checkout on Apple Silicon macOS, with Python 3.11+, Bash, curl and tar:
 
 ```sh
-maraca add rattle_h2        # Multiplexed async HTTP/2 + WebSocket over rattle-async / rattle-tls
-maraca add rattle_h2_core   # Zero-dep AnTT-proved RFC 9113 / RFC 6455 FSM + wire frame codec
-maraca add rattle_h2_hpack  # RFC 7541 static + bounded dynamic table + canonical Huffman codec
+# Use a new directory outside this checkout. The script checks pinned SHA-256 digests.
+bash scripts/fetch_deps.sh ../h2-deps
+export RATTLE_ROOT="$PWD/../h2-deps/rattle"
+export RATTLE_ASYNC_ROOT="$PWD/../h2-deps/rattle-async"
+export RATTLE_TLS_ROOT="$PWD/../h2-deps/rattle-tls"
+python3 scripts/build.py examples/roundtrip.rt -o build/roundtrip
+./build/roundtrip
 ```
 
-Also packaged for `shedpkg.dev` (`Shed.toml`), `rattlebell` (`rattlebell.json`), `snekpm` (`snekpm.toml`), `crotalus` (`Rattle.toml`), and Bazel (`MODULE.bazel` + `crates/*/BUILD.bazel`).
+Expected: `GET /hello -> 200 hello`. [The full example](examples/roundtrip.rt) binds an ephemeral loopback listener, spawns the server, checks the stream ID and response bytes, and sends GOAWAY. To build your own program, substitute its `.rt` path. Use `--with-tls` only if importing TLS. This route builds from source without registry caches or precompiled sibling crates. It uses the [xymoxy community compiler v0.1.4](https://github.com/xymoxy/rattle/releases/tag/v0.1.4-arm64-macos), async 0.8.0 and TLS 0.5.0. The build uses `--unproved` for runtime tests, not as proof evidence.
 
----
+**Server:** call `H2ServerConn::accept(stream, H2ServerConfig::default_config()).await`, then `next_request().await`. For `Ok(Some(req))`, call `send_response(req.stream_id, H2Response::ok_text("hello")).await`. `Ok(None)` ends the loop; propagate errors. [The interop server](examples/h2_interop/src/main.rt) shows both prior-knowledge h2c and TLS 1.3. Negotiate and check ALPN `h2` before handing over a TLS stream.
 
-## Quickstart
+**Client:** call `H2ClientConn::connect(stream).await`, then `send_request("GET", "/hello", "http", "localhost", &[], &[]).await`. Save the returned ID. `recv_response().await` delivers `Ok(Some((id, response)))` for the next completed stream, not necessarily the last request sent. Use the ID to match responses. A single owner drives each connection.
+
+## Published packages
+
+Maraca publishes [rattle_h2](https://maraca.dev/api/v1/seeds/rattle_h2), [rattle_h2_hpack](https://maraca.dev/api/v1/seeds/rattle_h2_hpack) and [rattle_h2_core](https://maraca.dev/api/v1/seeds/rattle_h2_core) separately. **0.1.0 is older than this source.** It predates response trailers, the updated async dependency and fresh WebSocket client nonces and masks. Do not use its WebSocket client on untrusted networks. Use the source route above for the networking examples. Do not substitute a repository tag for a registry checksum.
+
+For HPACK alone, install [Maraca](https://maraca.dev) v0.1.1 with its Apple Silicon toolchain 0.1.0, then `maraca new headers`, `cd headers`, `maraca add rattle_h2_hpack@0.1.0`. Replace `src/main.rt` with:
 
 ```rust
-use rattle_async::net::SocketAddrV4;
-use rattle_async::Runtime;
-use rattle_h2::{H2ClientConn, H2Response, H2ServerConfig, H2ServerConn};
-
-#[partial]
-#[unconfined]
+use rattle_h2_hpack::HpackCodec;
+#[partial] #[unconfined]
 fn main() -> u8 {
-    let rt = Runtime::new_current_thread();
-    rt.block_on_with(|h| async move {
-        let listener = h.tcp_bind(SocketAddrV4::localhost(0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let srv = h.spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut conn = H2ServerConn::accept(tcp, H2ServerConfig::default_config()).await.unwrap();
-            if let Ok(Some(req)) = conn.next_request().await {
-                let _ = conn.send_response(req.stream_id, H2Response::ok_text("hello HTTP/2")).await;
-            }
-        });
-
-        let tcp = h.tcp_connect(addr).await.unwrap();
-        let mut cli = H2ClientConn::connect(tcp).await.unwrap();
-        let sid = cli.send_request("GET", "/hello", "http", "localhost", &[], &[]).await.unwrap();
-        let (_id, resp) = cli.recv_response().await.unwrap().unwrap();
-        assert_eq!(resp.status, 200);
-        let _ = (sid, srv.await);
-    });
-    0
+    let mut codec = HpackCodec::new(4096);
+    let Some(fields) = codec.decode(&[0x82, 0x86, 0x84]) else { return 1; };
+    if fields.len() != 3 || fields[0].value != "GET" { return 1; }
+    println!("GET"); 0
 }
 ```
 
-Works identically over `rattle_tls::TlsStream<AsyncTcpStream>` (verified live with `curl --http2 --tlsv1.3 -k https://...` negotiating `TLS_AES_128_GCM_SHA256` + ALPN `h2`!) and `SimTcpStream` (`SimCluster` deterministic fault injection).
+Run `maraca run --frozen`. HPACK needs only core; core has no seed dependencies. Add `rattle_h2` for HTTP/2, which also brings in `rattle_async_core`. The registry does not supply the native source-build compiler above. If `used_functional` refuses a call such as `rattle_h2_core::window_credit`, the published function lacks a functional contract. Inspect `maraca audit`; do not relax policy to claim a pass. A successful audit of method calls is not proof of their behavior. Use each `crates/*/Seed.toml` as its distribution root, not this repository root. Other package-manager manifests are metadata, not supported installers.
 
----
+## Limits
 
-## Architecture (`3` Crates, `1,913` Total LOC, Every Crate `<= 1,000 LOC`)
+- On Apple Silicon the Maraca 0.1.0 toolchain can compile the published loopback example's dependencies but fail at TCP bind, before any HTTP/2 traffic. Use the pinned source build for networking. With async 0.8.0 on Darwin, an immediate first write after connect has intermittently failed in the WebSocket fixture. The test now pairs sockets before Upgrade; it does not establish transport readiness under arbitrary scheduling.
 
-| Crate | LOC | Dependencies | Role |
-|---|---:|---|---|
-| [`crates/core`](crates/core) (`rattle_h2_core`) | 472 | **Zero** | `#![total]` AnTT-proved RFC 9113 7-state FSM, stream-ID monotonicity, window math, CVE-2023-44487 Rapid-Reset cap, HPACK bound, WebSocket frame codec |
-| [`crates/hpack`](crates/hpack) (`rattle_h2_hpack`) | 484 | `rattle_h2_core` | RFC 7541 61-entry static table, bounded dynamic table, canonical Appendix B Huffman encoder/decoder |
-| [`crates/h2`](crates/h2) (`rattle_h2`) | 957 | `rattle_async_core`, `rattle_h2_core`, `rattle_h2_hpack` | Multiplexed `H2ServerConn<S>` (with HTTP/2 trailers), `H2ClientConn<S>`, and `WebSocketStream<S>` (with pure-Rattle SHA-1 + Base64 Upgrade handshake) |
+- Complete messages are buffered in memory. No streaming backpressure, automatic connection driver, body budget or full gRPC support. Limit input upstream. Buffered sends must fit available credit and each header block must fit one frame. A `FlowControlError` is not an automatic retry. Drop a connection after I/O or protocol failure.
+- Server response trailers are supported. The client exposes them in the same header list. No distinct trailer API, request trailers, server push, HTTP/1.1 h2c upgrade or automatic graceful drain. GOAWAY is a signal; coordinate outstanding requests before shutdown.
+- HPACK decodes Huffman strings; the encoder uses static indexes and literal strings. WebSocket is a separate HTTP/1.1 Upgrade path, not extended CONNECT. No fragmented message reassembly. Only use the example's fixed test identity on loopback.
 
----
+## Reproduce the checks
 
-## Formal Proofs & 6 Automated Negative Mutations (`18/18` Rejected)
+```sh
+python3 scripts/ci_check.py
+python3 scripts/prove.py --negative
+python3 scripts/build.py tests/test_h2_async.rt --with-tls -o build/test_h2_async-arm64-macos
+./build/test_h2_async-arm64-macos
+python3 scripts/build.py examples/h2_interop/src/main.rt --with-tls -o build/h2_interop-arm64-macos
+# Use an HTTP/2 + TLS 1.3 build, for example Homebrew curl:
+CURL_BIN="$(brew --prefix curl)/bin/curl" bash scripts/test_curl_interop.sh
+```
 
-| Mutation ID | Bug Injected | AnTT Verdict (3 Targets) |
-|---|---|---|
-| `illegal-closed-to-open` | Allow reopening a `S_CLOSED` HTTP/2 stream | **REJECTED (3/3)** · 0 binary |
-| `window-overflow-2p31` | Permit `WINDOW_UPDATE` exceeding `2^31 - 1` | **REJECTED (3/3)** · 0 binary |
-| `rapid-reset-uncapped` | Allow CVE-2023-44487 `RST_STREAM` flood past cap without `GOAWAY` | **REJECTED (3/3)** · 0 binary |
-| `hpack-table-overflow` | Permit HPACK dynamic table size `> max_size` | **REJECTED (3/3)** · 0 binary |
-| `stream-id-regression` | Accept non-increasing stream ID `<= last_id` | **REJECTED (3/3)** · 0 binary |
-| `ws-oversized-control-frame` | Accept RFC 6455 control frame `> 125` bytes | **REJECTED (3/3)** · 0 binary |
+Use `--target aarch64-linux` or `--target x86_64-linux` with `build.py` and a distinct output path for Linux. Run the resulting binaries on the corresponding Linux host. The proof driver emits three executables and runs only the macOS one. Cross-compiling is not runtime verification.
 
----
+The [standalone AnTT model](crates/core/tests/verify_h2_core.rt) checks selected state transitions, stream IDs, window arithmetic, reset budgets, table accounting and WebSocket control-frame bounds. Its definitions are separate from [production helpers](crates/core/src/fsm.rt). It does **not** prove the runtime, wire codec, TLS, compiler backend or RFC conformance. [Runtime tests](tests/test_h2_async.rt) cover RFC vectors, 16 pipelined streams, trailers, window refusal, GOAWAY, certificate pinning, ALPN, WebSocket and seeded simulation. The curl test requires HTTP/2 support (`curl -V`); `-k` disables trust checks only for this self-signed loopback test.
 
-## Rattle Verified Stack
-
-| Project | Purpose | Docs |
-|---|---|---|
-| [`rattle-async`](https://github.com/danieljohnmorris/rattle-async) | 6-mode, inline-reactor, lock-free, AnTT-verified async runtime | [danieljohnmorris.github.io/rattle-async](https://danieljohnmorris.github.io/rattle-async/) |
-| [`rattle-cli`](https://github.com/danieljohnmorris/rattle-cli) | Zero-dep, AnTT-proved declarative CLI & subcommand parser (`clap` for Rattle) | [danieljohnmorris.github.io/rattle-cli](https://danieljohnmorris.github.io/rattle-cli/) |
-| [`rattle-tls`](https://github.com/danieljohnmorris/rattle-tls) | Pure-Rattle, zero-C, AnTT-verified TLS 1.3 (RFC 8446) with OpenSSL interop | [danieljohnmorris.github.io/rattle-tls](https://danieljohnmorris.github.io/rattle-tls/) |
-| **`rattle-h2`** | AnTT-verified HTTP/2 (RFC 9113) + WebSocket (RFC 6455) with Rapid-Reset proof | [danieljohnmorris.github.io/rattle-h2](https://danieljohnmorris.github.io/rattle-h2/) |
-
-Licensed under [Apache-2.0](LICENSE).
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)

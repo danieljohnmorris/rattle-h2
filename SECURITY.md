@@ -2,13 +2,8 @@
 
 ## AnTT Formal Verification Boundary
 
-`rattle-h2` formally proves protocol safety laws in AnTT (`0 axioms`, `0 holes`, `18/18` negative mutations rejected across 3 targets):
+The [standalone model](crates/core/tests/verify_h2_core.rt) checks selected stream transitions, stream IDs, flow-control arithmetic, reset budgets, table accounting and WebSocket predicates. It is not the production implementation. For example, signalling a reset limit in this model does not prove that a peer receives GOAWAY or guarantee service availability.
 
-- **RFC 9113 Stream FSM:** Closed streams (`S_CLOSED`) are strictly absorbing; half-closed send/recv directions cannot be violated.
-- **Stream-ID Monotonicity:** New stream IDs strictly increase, obey parity, and never exceed `2^31 - 1`.
-- **Flow-Control Windows:** `DATA` consumption cannot underflow; `WINDOW_UPDATE` rejects `0` and cannot overflow `2^31 - 1`.
-- **CVE-2023-44487 Rapid-Reset Defense:** Per-connection `RST_STREAM` budget cannot exceed `rapid_reset_limit` and forces `GOAWAY(ENHANCE_YOUR_CALM = 0x0b)`.
-- **HPACK Dynamic Table Bound:** Post-insert size never exceeds `max_size`.
-- **RFC 6455 WebSocket Bounds:** Control frames (`opcode >= 8`) are strictly `<= 125` bytes and non-fragmented (`FIN=1`), and unmasked client->server frames are rejected.
+The runtime buffers messages. It has no general resource budget or full protocol conformance guarantee. Keep test certificates and keys confined to loopback; check peer identity and ALPN for real TLS connections. The Maraca 0.1.0 client uses a fixed WebSocket nonce and deterministic masks. Do not use that client on untrusted networks.
 
 Report security issues via [GitHub Security Advisories](https://github.com/danieljohnmorris/rattle-h2/security/advisories/new).
