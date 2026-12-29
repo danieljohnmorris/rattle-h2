@@ -361,3 +361,6 @@ td.num, th.num { text-align: right; font-family: var(--font-mono); }
   .nav-links { gap: 8px 14px; }
   .hero { padding: 0 0 32px; }
 }
+
+a.stack-brand { text-decoration: none; color: inherit; transition: opacity 120ms ease; }
+a.stack-brand:hover { opacity: 0.8; }
