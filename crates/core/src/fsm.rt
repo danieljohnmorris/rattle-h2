@@ -30,14 +30,19 @@ pub const DEFAULT_INITIAL_WINDOW: u32 = 65_535;
 pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16_384;
 pub const MAX_ALLOWED_FRAME_SIZE: u32 = 16_777_215; // 2^24 - 1
 pub const DEFAULT_RAPID_RESET_LIMIT: u32 = 64;    // CVE-2023-44487 cap
+pub const MAX_CONTINUATION_FRAMES: u32 = 8;       // CVE-2024-27316 cap
+pub const MAX_HEADER_BLOCK_BYTES: usize = 65_536;
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
+pub const MAX_WS_MESSAGE_BYTES: usize = 16_777_216;
 
 // RFC 9113 §7 Error codes
 pub const ERR_NO_ERROR: u32 = 0x0;
 pub const ERR_PROTOCOL_ERROR: u32 = 0x1;
 pub const ERR_INTERNAL_ERROR: u32 = 0x2;
 pub const ERR_FLOW_CONTROL_ERROR: u32 = 0x3;
-pub const ERR_FRAME_SIZE_ERROR: u32 = 0x6;
 pub const ERR_STREAM_CLOSED: u32 = 0x5;
+pub const ERR_FRAME_SIZE_ERROR: u32 = 0x6;
+pub const ERR_REFUSED_STREAM: u32 = 0x7;
 pub const ERR_CANCEL: u32 = 0x8;
 pub const ERR_ENHANCE_YOUR_CALM: u32 = 0xb;
 

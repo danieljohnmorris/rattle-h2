@@ -1,101 +1,18 @@
 // Copyright 2026 Daniel Morris
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pure-Rattle RFC 6455 WebSocket stream (`WebSocketStream<S>`) with built-in SHA-1 & Base64
-//! for the `Sec-WebSocket-Accept` handshake and control-frame validation.
+//! Pure-Rattle RFC 6455 WebSocket stream (`WebSocketStream<S>`) with fragmentation reassembly,
+//! strict invalid-frame rejection, and CRLF-safe HTTP/1.1 Upgrade handshakes.
 
 use rattle_async_core::traits::{AsyncRead, AsyncWrite, read, write_all};
-use rattle_h2_core::frame::{
-    WS_OP_BINARY, WS_OP_CLOSE, WS_OP_PING, WS_OP_PONG, WS_OP_TEXT, decode_ws_frame, encode_ws_frame,
+use rattle_h2_core::{
+    MAX_WS_MESSAGE_BYTES, WS_OP_BINARY, WS_OP_CLOSE, WS_OP_CONT, WS_OP_PING, WS_OP_PONG,
+    WS_OP_TEXT, WsDecodeResult, decode_ws_frame_status, encode_ws_frame, extract_header_value,
+    find_header_end, is_invalid_http_token,
 };
+pub use rattle_h2_core::{base64_encode, sha1, ws_accept_key};
 use std::io;
 use std::pin::Pin;
-
-const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-
-/// Pure-Rattle FIPS 180-4 SHA-1 (used strictly for RFC 6455 §4.2.2 `Sec-WebSocket-Accept`).
-#[partial] pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301; let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE; let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len().saturating_add(72));
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() & 63) != 56 { msg.push(0); }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut off = 0usize;
-    while off <= msg.len() && msg.len() - off >= 64 {
-        let mut w = [0u32; 80];
-        let mut i = 0usize;
-        while i < 16 {
-            let b = off.saturating_add(i.wrapping_mul(4));
-            if b.saturating_add(3) < msg.len() {
-                w[i] = ((msg[b] as u32) << 24) | ((msg[b + 1] as u32) << 16)
-                    | ((msg[b + 2] as u32) << 8) | (msg[b + 3] as u32);
-            }
-            i = i.saturating_add(1);
-        }
-        let mut wi = 16usize;
-        while wi < 80 {
-            let x = w[wi.saturating_sub(3)] ^ w[wi.saturating_sub(8)]
-                ^ w[wi.saturating_sub(14)] ^ w[wi.saturating_sub(16)];
-            w[wi] = x.rotate_left(1);
-            wi = wi.saturating_add(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        let mut t = 0usize;
-        while t < 80 {
-            let (f, k) = if t < 20 { ((b & c) | ((!b) & d), 0x5A82_7999u32) }
-                else if t < 40 { (b ^ c ^ d, 0x6ED9_EBA1u32) }
-                else if t < 60 { ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32) }
-                else { (b ^ c ^ d, 0xCA62_C1D6u32) };
-            let tmp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[t]);
-            e = d; d = c; c = b.rotate_left(30); b = a; a = tmp;
-            t = t.saturating_add(1);
-        }
-        h0 = h0.wrapping_add(a); h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c); h3 = h3.wrapping_add(d); h4 = h4.wrapping_add(e);
-        off = off.saturating_add(64);
-    }
-
-    let mut out = [0u8; 20];
-    let hs = [h0, h1, h2, h3, h4];
-    let mut i = 0usize;
-    while i < 5 {
-        let bs = hs[i].to_be_bytes(); let o = i.wrapping_mul(4);
-        if o.saturating_add(3) < 20 { out[o] = bs[0]; out[o + 1] = bs[1]; out[o + 2] = bs[2]; out[o + 3] = bs[3]; }
-        i = i.saturating_add(1);
-    }
-    out
-}
-
-#[partial] pub fn base64_encode(input: &[u8]) -> String {
-    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity((input.len().saturating_add(2) / 3).saturating_mul(4));
-    let mut i = 0usize;
-    while i < input.len() {
-        let i1 = i.saturating_add(1); let i2 = i.saturating_add(2);
-        let b0 = input[i] as usize;
-        let b1 = if i1 < input.len() { input[i1] as usize } else { 0 };
-        let b2 = if i2 < input.len() { input[i2] as usize } else { 0 };
-        out.push(TAB[(b0 >> 2) & 0x3f]);
-        out.push(TAB[(((b0 & 3) << 4) | (b1 >> 4)) & 0x3f]);
-        out.push(if i1 < input.len() { TAB[(((b1 & 0x0f) << 2) | (b2 >> 6)) & 0x3f] } else { b'=' });
-        out.push(if i2 < input.len() { TAB[b2 & 0x3f] } else { b'=' });
-        i = i.saturating_add(3);
-    }
-    String::from_utf8(out).unwrap_or_else(|_| String::new())
-}
-
-#[partial] pub fn ws_accept_key(client_key: &str) -> String {
-    let mut raw = Vec::with_capacity(client_key.len().saturating_add(WS_GUID.len()));
-    raw.extend_from_slice(client_key.as_bytes());
-    raw.extend_from_slice(WS_GUID);
-    base64_encode(&sha1(&raw))
-}
 
 #[derive(Clone, Drop, PartialEq, Eq)]
 pub enum WsMessage {
@@ -111,68 +28,14 @@ pub struct WebSocketStream<S> {
     inner: Pin<Box<S>>,
     rx_buf: Vec<u8>,
     is_server: bool,
-}
-
-#[partial] fn find_header_end(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 4 { return None; }
-    let limit = buf.len() - 4;
-    let mut i = 0usize;
-    while i <= limit {
-        let i1 = i.saturating_add(1); let i2 = i.saturating_add(2); let i3 = i.saturating_add(3);
-        if i3 < buf.len() && buf[i] == b'\r' && buf[i1] == b'\n' && buf[i2] == b'\r' && buf[i3] == b'\n' {
-            return Some(i.saturating_add(4));
-        }
-        if i == limit { break; }
-        i = i.saturating_add(1);
-    }
-    None
-}
-
-#[partial] fn trim_ascii_ws(b: &[u8]) -> &[u8] {
-    let mut s = 0usize; let mut e = b.len();
-    while s < e && (b[s] == b' ' || b[s] == b'\t') { s = s.saturating_add(1); }
-    while e > s {
-        let prev = e.saturating_sub(1);
-        if prev < b.len() && (b[prev] == b' ' || b[prev] == b'\t') { e = prev; } else { break; }
-    }
-    if s <= e && e <= b.len() { &b[s..e] } else { &[] }
-}
-
-#[partial] fn extract_header_value(head: &str, needle_lower: &str) -> Option<String> {
-    let hb = head.as_bytes();
-    let lb = needle_lower.as_bytes();
-    let mut start = 0usize;
-    while start < hb.len() {
-        let mut end = start;
-        while end < hb.len() && hb[end] != b'\r' && hb[end] != b'\n' { end = end.saturating_add(1); }
-        let line = if start <= end && end <= hb.len() { &hb[start..end] } else { &[] };
-        let mut colon = 0usize;
-        while colon < line.len() && line[colon] != b':' { colon = colon.saturating_add(1); }
-        if colon < line.len() {
-            let nb = trim_ascii_ws(&line[..colon]);
-            if nb.len() == lb.len() {
-                let mut eq = true; let mut i = 0usize;
-                while i < nb.len() && i < lb.len() {
-                    let c = if nb[i] >= b'A' && nb[i] <= b'Z' { nb[i].saturating_add(32) } else { nb[i] };
-                    if c != lb[i] { eq = false; break; }
-                    i = i.saturating_add(1);
-                }
-                if eq {
-                    let vstart = colon.saturating_add(1);
-                    let vb = if vstart <= line.len() { trim_ascii_ws(&line[vstart..]) } else { &[] };
-                    if let Ok(vs) = core::str::from_utf8(vb) { return Some(String::from(vs)); }
-                }
-            }
-        }
-        start = end;
-        while start < hb.len() && (hb[start] == b'\r' || hb[start] == b'\n') { start = start.saturating_add(1); }
-    }
-    None
+    frag_op: u8,
+    frag_buf: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
     /// Complete RFC 6455 HTTP/1.1 server Upgrade handshake over any async stream `S`.
-    #[partial] pub async fn accept(stream: S) -> io::Result<WebSocketStream<S>> {
+    #[partial]
+    pub async fn accept(stream: S) -> io::Result<WebSocketStream<S>> {
         let mut inner = Box::pin(stream);
         let mut buf: Vec<u8> = Vec::new();
         let mut tmp = [0u8; 1024];
@@ -196,11 +59,15 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
         write_all(inner.as_mut(), resp.as_bytes()).await?;
         let mut rem = Vec::new();
         if hdr_end < buf.len() { rem.extend_from_slice(&buf[hdr_end..]); }
-        Ok(WebSocketStream { inner, rx_buf: rem, is_server: true })
+        Ok(WebSocketStream { inner, rx_buf: rem, is_server: true, frag_op: 0, frag_buf: Vec::new() })
     }
 
     /// Complete RFC 6455 HTTP/1.1 client Upgrade handshake over any async stream `S`.
-    #[partial] #[unconfined] pub async fn connect(stream: S, host: &str, path: &str) -> io::Result<WebSocketStream<S>> {
+    #[partial] #[unconfined]
+    pub async fn connect(stream: S, host: &str, path: &str) -> io::Result<WebSocketStream<S>> {
+        if is_invalid_http_token(host) || is_invalid_http_token(path) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
         let mut inner = Box::pin(stream);
         let mut nonce = [0u8; 16];
         if crate::getrandom(&mut nonce, 0) != 16 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
@@ -230,10 +97,11 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
         if got_accept != expected_accept { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
         let mut rem = Vec::new();
         if hdr_end < buf.len() { rem.extend_from_slice(&buf[hdr_end..]); }
-        Ok(WebSocketStream { inner, rx_buf: rem, is_server: false })
+        Ok(WebSocketStream { inner, rx_buf: rem, is_server: false, frag_op: 0, frag_buf: Vec::new() })
     }
 
-    #[partial] #[unconfined] async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    #[partial] #[unconfined]
+    async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let mask = if self.is_server { None } else {
             let mut key = [0u8; 4];
             if crate::getrandom(&mut key, 0) != 4 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
@@ -250,22 +118,60 @@ impl<S: AsyncRead + AsyncWrite + Drop> WebSocketStream<S> {
     #[partial] #[unconfined] pub async fn send_pong(&mut self, data: &[u8]) -> io::Result<()> { self.send_frame(WS_OP_PONG, data).await }
     #[partial] #[unconfined] pub async fn send_close(&mut self) -> io::Result<()> { self.send_frame(WS_OP_CLOSE, &[]).await }
 
-    #[partial] pub async fn recv_message(&mut self) -> io::Result<WsMessage> {
+    #[partial]
+    pub async fn recv_message(&mut self) -> io::Result<WsMessage> {
         let mut tmp = [0u8; 4096];
         loop {
-            if let Some((frame, used)) = decode_ws_frame(&self.rx_buf, self.is_server) {
-                let mut rest = Vec::new();
-                if used < self.rx_buf.len() { rest.extend_from_slice(&self.rx_buf[used..]); }
-                self.rx_buf = rest;
-                if frame.opcode == WS_OP_TEXT {
-                    let s = String::from_utf8(frame.payload)
-                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-                    return Ok(WsMessage::Text(s));
+            match decode_ws_frame_status(&self.rx_buf, self.is_server) {
+                WsDecodeResult::Invalid => {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
                 }
-                if frame.opcode == WS_OP_BINARY { return Ok(WsMessage::Binary(frame.payload)); }
-                if frame.opcode == WS_OP_PING { return Ok(WsMessage::Ping(frame.payload)); }
-                if frame.opcode == WS_OP_PONG { return Ok(WsMessage::Pong(frame.payload)); }
-                if frame.opcode == WS_OP_CLOSE { return Ok(WsMessage::Close); }
+                WsDecodeResult::Complete(frame, used) => {
+                    let mut rest = Vec::new();
+                    if used < self.rx_buf.len() { rest.extend_from_slice(&self.rx_buf[used..]); }
+                    self.rx_buf = rest;
+                    if frame.opcode == WS_OP_PING { return Ok(WsMessage::Ping(frame.payload)); }
+                    if frame.opcode == WS_OP_PONG { return Ok(WsMessage::Pong(frame.payload)); }
+                    if frame.opcode == WS_OP_CLOSE { return Ok(WsMessage::Close); }
+                    if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+                        if self.frag_op != 0 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+                        if frame.fin {
+                            if frame.opcode == WS_OP_TEXT {
+                                let s = String::from_utf8(frame.payload)
+                                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+                                return Ok(WsMessage::Text(s));
+                            }
+                            return Ok(WsMessage::Binary(frame.payload));
+                        }
+                        self.frag_op = frame.opcode;
+                        self.frag_buf = frame.payload;
+                        continue;
+                    }
+                    if frame.opcode == WS_OP_CONT {
+                        if self.frag_op == 0 { return Err(io::Error::from(io::ErrorKind::InvalidData)); }
+                        if self.frag_buf.len().saturating_add(frame.payload.len()) > MAX_WS_MESSAGE_BYTES {
+                            return Err(io::Error::from(io::ErrorKind::InvalidData));
+                        }
+                        self.frag_buf.extend_from_slice(&frame.payload);
+                        if frame.fin {
+                            let op = self.frag_op;
+                            self.frag_op = 0;
+                            let data = self.frag_buf.clone();
+                            self.frag_buf.clear();
+                            if op == WS_OP_TEXT {
+                                let s = String::from_utf8(data)
+                                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+                                return Ok(WsMessage::Text(s));
+                            }
+                            return Ok(WsMessage::Binary(data));
+                        }
+                        continue;
+                    }
+                    return Err(io::Error::from(io::ErrorKind::InvalidData));
+                }
+                WsDecodeResult::Incomplete => {}
+            }
+            if self.rx_buf.len() > MAX_WS_MESSAGE_BYTES.saturating_add(14) {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
             let n = read(self.inner.as_mut(), &mut tmp).await?;

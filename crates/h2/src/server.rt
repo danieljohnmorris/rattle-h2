@@ -5,17 +5,18 @@
 
 use rattle_async_core::traits::{AsyncRead, AsyncWrite, read, read_exact, write_all};
 use rattle_h2_core::{
-    DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE, DEFAULT_RAPID_RESET_LIMIT,
-    ERR_ENHANCE_YOUR_CALM, ERR_FLOW_CONTROL_ERROR, ERR_FRAME_SIZE_ERROR, ERR_NO_ERROR,
-    ERR_PROTOCOL_ERROR, EV_RECV_DATA, EV_RECV_END_STREAM, EV_RECV_HEADERS,
+    DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    DEFAULT_RAPID_RESET_LIMIT, ERR_ENHANCE_YOUR_CALM, ERR_FLOW_CONTROL_ERROR, ERR_FRAME_SIZE_ERROR,
+    ERR_NO_ERROR, ERR_PROTOCOL_ERROR, EV_RECV_DATA, EV_RECV_END_STREAM, EV_RECV_HEADERS,
     EV_SEND_DATA, EV_SEND_END_STREAM, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED,
     FLAG_PRIORITY, FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING,
     FRAME_PRIORITY, FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, FrameHeader,
-    H2_CLIENT_PREFACE, MAX_WINDOW_SIZE, S_CLOSED, S_IDLE, SETTINGS_INITIAL_WINDOW_SIZE,
-    SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE, encode_frame, encode_goaway,
-    encode_ping, encode_rst_stream, encode_settings, encode_settings_ack, encode_window_update,
-    is_valid_max_frame_size, parse_u32_be, rapid_reset_step, stream_step, validate_new_stream_id,
-    window_consume, window_credit,
+    H2_CLIENT_PREFACE, MAX_CONTINUATION_FRAMES, MAX_HEADER_BLOCK_BYTES, MAX_WINDOW_SIZE, S_CLOSED,
+    S_IDLE, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE,
+    encode_goaway, encode_ping, encode_rst_stream, encode_settings, encode_settings_ack,
+    encode_window_update, is_valid_max_frame_size, parse_u32_be, rapid_reset_step, stream_step,
+    strip_data_padding, strip_headers_padding_priority, try_encode_frame, usize_to_string,
+    validate_new_stream_id, window_consume, window_credit,
 };
 use rattle_h2_hpack::{DEFAULT_DYNAMIC_TABLE_SIZE, HeaderField, HpackCodec};
 use std::pin::Pin;
@@ -23,7 +24,8 @@ use std::pin::Pin;
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum H2Error {
     BadPreface, ProtocolError, FlowControlError, FrameSizeError,
-    RapidResetEnhanceYourCalm, HpackError, Io,
+    RapidResetEnhanceYourCalm, HpackError, BodyTooLarge,
+    StreamReset(u32, u32), GoAway(u32, u32), Io,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -32,6 +34,7 @@ pub struct H2ServerConfig {
     pub initial_window_size: u32,
     pub max_frame_size: u32,
     pub rapid_reset_limit: u32,
+    pub max_request_body_bytes: usize,
 }
 
 impl H2ServerConfig {
@@ -41,6 +44,7 @@ impl H2ServerConfig {
             initial_window_size: DEFAULT_INITIAL_WINDOW,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             rapid_reset_limit: DEFAULT_RAPID_RESET_LIMIT,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
         }
     }
 }
@@ -99,44 +103,11 @@ pub struct H2ServerConn<S> {
     Ok(Some(FrameHeader::decode(&raw)))
 }
 
-pub(crate) fn strip_headers_padding_priority(flags: u8, payload: &[u8]) -> Option<&[u8]> {
-    let mut start = 0usize;
-    let mut pad_len = 0usize;
-    if (flags & FLAG_PADDED) != 0 {
-        if payload.is_empty() { return None; }
-        pad_len = payload[0] as usize;
-        start = start.saturating_add(1);
-    }
-    if (flags & FLAG_PRIORITY) != 0 { start = start.saturating_add(5); }
-    let Some(total_overhead) = start.checked_add(pad_len) else { return None; };
-    if total_overhead > payload.len() { return None; }
-    let end = payload.len() - pad_len;
-    if start <= end && end <= payload.len() { Some(&payload[start..end]) } else { None }
-}
-
-pub(crate) fn strip_data_padding(flags: u8, payload: &[u8]) -> Option<&[u8]> {
-    if (flags & FLAG_PADDED) == 0 { return Some(payload); }
-    if payload.is_empty() { return None; }
-    let pad = payload[0] as usize;
-    let Some(total) = pad.checked_add(1) else { return None; };
-    if total > payload.len() { return None; }
-    let end = payload.len() - pad;
-    if 1 <= end && end <= payload.len() { Some(&payload[1..end]) } else { None }
-}
-
 pub(crate) fn window_increment(payload: &[u8]) -> Result<u32, H2Error> {
     if payload.len() != 4 { return Err(H2Error::FrameSizeError); }
     let inc = parse_u32_be(payload).ok_or(H2Error::FrameSizeError)? & MAX_WINDOW_SIZE;
     if inc == 0 { return Err(H2Error::ProtocolError); }
     Ok(inc)
-}
-
-#[partial] fn usize_to_string(mut v: usize) -> String {
-    if v == 0 { return String::from("0"); }
-    let mut digits = Vec::new();
-    while v > 0 { digits.push(b'0'.saturating_add((v % 10) as u8)); v /= 10; }
-    digits.reverse();
-    String::from_utf8(digits).unwrap_or_else(|_| String::from("0"))
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
@@ -182,6 +153,36 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
         let mut payload = vec![0u8; hdr.length as usize];
         if hdr.length > 0 { read_exact(self.inner.as_mut(), &mut payload).await.map_err(|_| H2Error::Io)?; }
         Ok(Some((hdr, payload)))
+    }
+
+    #[partial] async fn read_header_block(&mut self, hdr: &FrameHeader, payload: &[u8]) -> Result<Vec<u8>, H2Error> {
+        let Some(frag) = strip_headers_padding_priority(hdr.flags, payload) else {
+            let _ = self.send_goaway(ERR_PROTOCOL_ERROR).await;
+            return Err(H2Error::ProtocolError);
+        };
+        if frag.len() > MAX_HEADER_BLOCK_BYTES {
+            let _ = self.send_goaway(ERR_ENHANCE_YOUR_CALM).await;
+            return Err(H2Error::ProtocolError);
+        }
+        let mut hblock = Vec::with_capacity(frag.len());
+        hblock.extend_from_slice(frag);
+        let mut end_headers = (hdr.flags & FLAG_END_HEADERS) != 0;
+        let mut cont_frames = 0u32;
+        while !end_headers {
+            let Some((chdr, cpay)) = self.read_frame().await? else { return Err(H2Error::ProtocolError); };
+            if chdr.frame_type != FRAME_CONTINUATION || chdr.stream_id != hdr.stream_id {
+                let _ = self.send_goaway(ERR_PROTOCOL_ERROR).await;
+                return Err(H2Error::ProtocolError);
+            }
+            cont_frames = cont_frames.saturating_add(1);
+            if cont_frames > MAX_CONTINUATION_FRAMES || hblock.len().saturating_add(cpay.len()) > MAX_HEADER_BLOCK_BYTES {
+                let _ = self.send_goaway(ERR_ENHANCE_YOUR_CALM).await;
+                return Err(H2Error::ProtocolError);
+            }
+            hblock.extend_from_slice(&cpay);
+            end_headers = (chdr.flags & FLAG_END_HEADERS) != 0;
+        }
+        Ok(hblock)
     }
 
     #[partial] pub async fn next_request(&mut self) -> Result<Option<H2Request>, H2Error> {
@@ -266,7 +267,41 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 }
                 continue;
             }
+            if hdr.frame_type == FRAME_CONTINUATION {
+                let _ = self.send_goaway(ERR_PROTOCOL_ERROR).await;
+                return Err(H2Error::ProtocolError);
+            }
             if hdr.frame_type == FRAME_HEADERS {
+                if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
+                    // RFC 9113 §8.1: trailing HEADERS on an open stream must carry END_STREAM.
+                    if (hdr.flags & FLAG_END_STREAM) == 0 || stream_step(self.streams[idx].state, EV_RECV_HEADERS).ok == 0 {
+                        let _ = self.send_goaway(ERR_PROTOCOL_ERROR).await;
+                        return Err(H2Error::ProtocolError);
+                    }
+                    let hblock = self.read_header_block(&hdr, &payload).await?;
+                    let Some(decoded) = self.hpack_dec.decode(&hblock) else { return Err(H2Error::HpackError); };
+                    let mut di = 0usize;
+                    while di < decoded.len() {
+                        if decoded[di].name.as_bytes().first() == Some(&b':') {
+                            let _ = self.send_goaway(ERR_PROTOCOL_ERROR).await;
+                            return Err(H2Error::ProtocolError);
+                        }
+                        self.streams[idx].headers.push(decoded[di].clone());
+                        di = di.saturating_add(1);
+                    }
+                    let estep = stream_step(self.streams[idx].state, EV_RECV_END_STREAM);
+                    self.streams[idx].state = estep.next_state;
+                    return Ok(Some(H2Request {
+                        stream_id: self.streams[idx].id, method: self.streams[idx].method.clone(),
+                        path: self.streams[idx].path.clone(), scheme: self.streams[idx].scheme.clone(),
+                        authority: self.streams[idx].authority.clone(), headers: self.streams[idx].headers.clone(),
+                        body: self.streams[idx].body.clone(),
+                    }));
+                }
+                if (self.streams.len() as u32) >= self.cfg.max_concurrent_streams {
+                    let _ = self.send_goaway(ERR_ENHANCE_YOUR_CALM).await;
+                    return Err(H2Error::ProtocolError);
+                }
                 let id_step = validate_new_stream_id(self.last_stream_id, hdr.stream_id, 1);
                 if id_step.ok == 0 {
                     let _ = write_all(self.inner.as_mut(), &encode_goaway(self.last_stream_id, ERR_PROTOCOL_ERROR)).await;
@@ -275,16 +310,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 self.last_stream_id = id_step.last_id;
                 let st1 = stream_step(S_IDLE, EV_RECV_HEADERS);
                 let mut state = st1.next_state;
-                let mut hblock: Vec<u8> = Vec::new();
-                let Some(frag) = strip_headers_padding_priority(hdr.flags, &payload) else { return Err(H2Error::ProtocolError); };
-                hblock.extend_from_slice(frag);
-                let mut end_headers = (hdr.flags & FLAG_END_HEADERS) != 0;
-                while !end_headers {
-                    let Some((chdr, cpay)) = self.read_frame().await? else { return Err(H2Error::ProtocolError); };
-                    if chdr.frame_type != FRAME_CONTINUATION || chdr.stream_id != hdr.stream_id { return Err(H2Error::ProtocolError); }
-                    hblock.extend_from_slice(&cpay);
-                    end_headers = (chdr.flags & FLAG_END_HEADERS) != 0;
-                }
+                let hblock = self.read_header_block(&hdr, &payload).await?;
                 let Some(decoded) = self.hpack_dec.decode(&hblock) else { return Err(H2Error::HpackError); };
                 let (mut method, mut path, mut scheme, mut authority) =
                     (String::from("GET"), String::from("/"), String::from("http"), String::new());
@@ -337,6 +363,10 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                     self.send_goaway(ERR_FLOW_CONTROL_ERROR).await?;
                     return Err(H2Error::FlowControlError);
                 }
+                if self.streams[idx].body.len().saturating_add(data.len()) > self.cfg.max_request_body_bytes {
+                    let _ = self.send_goaway(ERR_ENHANCE_YOUR_CALM).await;
+                    return Err(H2Error::BodyTooLarge);
+                }
                 // This buffered receiver returns all credit before reading the next frame.
                 if len32 > 0 {
                     write_all(self.inner.as_mut(), &encode_window_update(0, len32)).await.map_err(|_| H2Error::Io)?;
@@ -378,8 +408,8 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
             return Err(H2Error::FrameSizeError);
         }
         let hflags = FLAG_END_HEADERS | if resp.body.is_empty() && trailers.is_empty() { FLAG_END_STREAM } else { 0 };
-        write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, hflags, stream_id, &block))
-            .await.map_err(|_| H2Error::Io)?;
+        let hframe = try_encode_frame(FRAME_HEADERS, hflags, stream_id, &block).ok_or(H2Error::FrameSizeError)?;
+        write_all(self.inner.as_mut(), &hframe).await.map_err(|_| H2Error::Io)?;
 
         if !resp.body.is_empty() {
             let chunk_cap = if self.peer_max_frame_size > 0 { self.peer_max_frame_size as usize } else { 16_384 };
@@ -396,15 +426,17 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ServerConn<S> {
                 self.streams[idx].send_window -= n as i64;
                 let dflags = if last { FLAG_END_STREAM } else { 0 };
                 if end <= resp.body.len() && off <= end {
-                    write_all(self.inner.as_mut(), &encode_frame(FRAME_DATA, dflags, stream_id, &resp.body[off..end]))
-                        .await.map_err(|_| H2Error::Io)?;
+                    let dframe = try_encode_frame(FRAME_DATA, dflags, stream_id, &resp.body[off..end])
+                        .ok_or(H2Error::FrameSizeError)?;
+                    write_all(self.inner.as_mut(), &dframe).await.map_err(|_| H2Error::Io)?;
                 }
                 off = end;
             }
         }
         if !trailers.is_empty() {
-            write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, &tblock))
-                .await.map_err(|_| H2Error::Io)?;
+            let tframe = try_encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream_id, &tblock)
+                .ok_or(H2Error::FrameSizeError)?;
+            write_all(self.inner.as_mut(), &tframe).await.map_err(|_| H2Error::Io)?;
         }
         let es = stream_step(self.streams[idx].state, EV_SEND_END_STREAM);
         self.streams[idx].state = es.next_state;

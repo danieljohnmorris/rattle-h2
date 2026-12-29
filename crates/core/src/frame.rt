@@ -75,12 +75,23 @@ impl FrameHeader {
     }
 }
 
-pub fn encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
-    let hdr = FrameHeader { length: (payload.len() & 0x00ff_ffff) as u32, frame_type, flags, stream_id };
+/// Encode one RFC 9113 frame, rejecting payloads exceeding the 24-bit maximum (`0xFFFFFF`).
+pub fn try_encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > (MAX_ALLOWED_FRAME_SIZE as usize) {
+        return None;
+    }
+    let hdr = FrameHeader { length: payload.len() as u32, frame_type, flags, stream_id };
     let mut out = Vec::with_capacity(payload.len().saturating_add(9));
     out.extend_from_slice(&hdr.encode());
     out.extend_from_slice(payload);
-    out
+    Some(out)
+}
+
+pub fn encode_frame(frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    match try_encode_frame(frame_type, flags, stream_id, payload) {
+        Some(v) => v,
+        None => panic!("HTTP/2 frame payload exceeds 24-bit MAX_ALLOWED_FRAME_SIZE"),
+    }
 }
 
 #[partial]
@@ -130,6 +141,53 @@ pub fn is_valid_max_frame_size(sz: u32) -> bool {
     sz >= 16_384 && sz <= MAX_ALLOWED_FRAME_SIZE
 }
 
+pub fn strip_headers_padding_priority(flags: u8, payload: &[u8]) -> Option<&[u8]> {
+    let mut start = 0usize;
+    let mut pad_len = 0usize;
+    if (flags & FLAG_PADDED) != 0 {
+        if payload.is_empty() { return None; }
+        pad_len = payload[0] as usize;
+        start = start.saturating_add(1);
+    }
+    if (flags & FLAG_PRIORITY) != 0 { start = start.saturating_add(5); }
+    let Some(total_overhead) = start.checked_add(pad_len) else { return None; };
+    if total_overhead > payload.len() { return None; }
+    let end = payload.len() - pad_len;
+    if start <= end && end <= payload.len() { Some(&payload[start..end]) } else { None }
+}
+
+pub fn strip_data_padding(flags: u8, payload: &[u8]) -> Option<&[u8]> {
+    if (flags & FLAG_PADDED) == 0 { return Some(payload); }
+    if payload.is_empty() { return None; }
+    let pad = payload[0] as usize;
+    let Some(total) = pad.checked_add(1) else { return None; };
+    if total > payload.len() { return None; }
+    let end = payload.len() - pad;
+    if 1 <= end && end <= payload.len() { Some(&payload[1..end]) } else { None }
+}
+
+#[partial]
+pub fn usize_to_string(mut v: usize) -> String {
+    if v == 0 { return String::from("0"); }
+    let mut digits = Vec::new();
+    while v > 0 { digits.push(b'0'.saturating_add((v % 10) as u8)); v /= 10; }
+    digits.reverse();
+    String::from_utf8(digits).unwrap_or_else(|_| String::from("0"))
+}
+
+#[partial]
+pub fn parse_u16_ascii(s: &str) -> u16 {
+    let mut v = 0u16;
+    let bs = s.as_bytes();
+    let mut i = 0usize;
+    while i < bs.len() {
+        let b = bs[i];
+        if b >= b'0' && b <= b'9' { v = v.saturating_mul(10).saturating_add((b - b'0') as u16); }
+        i = i.saturating_add(1);
+    }
+    v
+}
+
 /// Encode an RFC 6455 WebSocket frame (masked when `mask_key` is `Some`).
 #[partial]
 pub fn encode_ws_frame(opcode: u8, fin: bool, payload: &[u8], mask_key: Option<[u8; 4]>) -> Option<Vec<u8>> {
@@ -173,23 +231,39 @@ pub struct WsFrame {
     pub payload: Vec<u8>,
 }
 
-/// Decode one WebSocket frame from `buf`, returning `(WsFrame, bytes_consumed)`.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub enum WsDecodeResult {
+    Complete(WsFrame, usize),
+    Incomplete,
+    Invalid,
+}
+
+fn is_valid_ws_opcode(opcode: u8) -> bool {
+    opcode == WS_OP_CONT || opcode == WS_OP_TEXT || opcode == WS_OP_BINARY
+        || opcode == WS_OP_CLOSE || opcode == WS_OP_PING || opcode == WS_OP_PONG
+}
+
+/// Decode one WebSocket frame from `buf`, distinguishing incomplete buffers from protocol errors.
 #[partial]
-pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usize)> {
-    if buf.len() < 2 { return None; }
+pub fn decode_ws_frame_status(buf: &[u8], expect_masked: bool) -> WsDecodeResult {
+    if buf.len() < 2 { return WsDecodeResult::Incomplete; }
+    // RFC 6455 §5.2: RSV1/RSV2/RSV3 must be 0 when no extension is negotiated.
+    if (buf[0] & 0x70) != 0 { return WsDecodeResult::Invalid; }
     let fin = (buf[0] & 0x80) != 0;
     let opcode = buf[0] & 0x0f;
+    if !is_valid_ws_opcode(opcode) { return WsDecodeResult::Invalid; }
     let masked = (buf[1] & 0x80) != 0;
     let len7 = (buf[1] & 0x7f) as u64;
     let mut pos = 2usize;
     let payload_len: u64 = if len7 <= 125 {
         len7
     } else if len7 == 126 {
-        if buf.len() < 4 { return None; }
+        if buf.len() < 4 { return WsDecodeResult::Incomplete; }
         pos = 4;
         ((buf[2] as u64) << 8) | (buf[3] as u64)
     } else {
-        if buf.len() < 10 { return None; }
+        if buf.len() < 10 { return WsDecodeResult::Incomplete; }
+        if (buf[2] & 0x80) != 0 { return WsDecodeResult::Invalid; }
         pos = 10;
         let mut v = 0u64;
         let mut i = 0usize;
@@ -207,16 +281,16 @@ pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usiz
         if masked { 1 } else { 0 },
         if expect_masked { 1 } else { 0 },
     ) == 0 {
-        return None;
+        return WsDecodeResult::Invalid;
     }
     let mask_bytes = if masked { 4usize } else { 0usize };
-    if payload_len > 16_777_216 { return None; }
+    if payload_len > 16_777_216 { return WsDecodeResult::Invalid; }
     let plen = payload_len as usize;
     let total = pos.saturating_add(mask_bytes).saturating_add(plen);
-    if buf.len() < total { return None; }
+    if buf.len() < total { return WsDecodeResult::Incomplete; }
     let mut payload = Vec::with_capacity(plen);
     if masked {
-        if pos.saturating_add(4) > buf.len() { return None; }
+        if pos.saturating_add(4) > buf.len() { return WsDecodeResult::Incomplete; }
         let key = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
         let start = pos.saturating_add(4);
         let mut i = 0usize;
@@ -231,5 +305,14 @@ pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usiz
             payload.extend_from_slice(&buf[pos..end]);
         }
     }
-    Some((WsFrame { fin, opcode, masked, payload }, total))
+    WsDecodeResult::Complete(WsFrame { fin, opcode, masked, payload }, total)
+}
+
+/// Decode one WebSocket frame from `buf`, returning `(WsFrame, bytes_consumed)`.
+#[partial]
+pub fn decode_ws_frame(buf: &[u8], expect_masked: bool) -> Option<(WsFrame, usize)> {
+    match decode_ws_frame_status(buf, expect_masked) {
+        WsDecodeResult::Complete(f, n) => Some((f, n)),
+        _ => None,
+    }
 }

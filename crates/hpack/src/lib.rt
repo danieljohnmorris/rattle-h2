@@ -13,6 +13,8 @@ use std::collections::VecDeque;
 use static_table::{STATIC_TABLE_LEN, find_static, static_entry};
 
 pub const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
+pub const DEFAULT_MAX_HEADER_LIST_SIZE: usize = 65_536;
+pub const DEFAULT_MAX_HEADER_FIELDS: usize = 512;
 
 #[derive(Clone, Drop, PartialEq, Eq)]
 pub struct HeaderField {
@@ -131,12 +133,31 @@ pub fn decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<usize>
 pub struct HpackCodec {
     pub dyn_table: DynamicTable,
     huff: HuffDecoder,
+    max_allowed_table_size: usize,
+    max_header_list_size: usize,
 }
 
 impl HpackCodec {
     #[partial]
     pub fn new(max_table_size: usize) -> HpackCodec {
-        HpackCodec { dyn_table: DynamicTable::new(max_table_size), huff: HuffDecoder::new() }
+        HpackCodec {
+            dyn_table: DynamicTable::new(max_table_size),
+            huff: HuffDecoder::new(),
+            max_allowed_table_size: max_table_size,
+            max_header_list_size: DEFAULT_MAX_HEADER_LIST_SIZE,
+        }
+    }
+
+    #[partial]
+    pub fn set_max_allowed_table_size(&mut self, max: usize) {
+        self.max_allowed_table_size = max;
+        if self.dyn_table.max_size() > max {
+            self.dyn_table.set_max_size(max);
+        }
+    }
+
+    pub fn set_max_header_list_size(&mut self, max: usize) {
+        self.max_header_list_size = max;
     }
 
     fn lookup_index(&self, idx: usize) -> Option<(String, String)> {
@@ -154,6 +175,7 @@ impl HpackCodec {
         if *pos >= buf.len() { return None; }
         let is_huff = (buf[*pos] & 0x80) != 0;
         let len = decode_int(buf, pos, 7)?;
+        if len > self.max_header_list_size { return None; }
         let Some(end) = (*pos).checked_add(len) else { return None; };
         if end > buf.len() || *pos > end { return None; }
         let slice = &buf[*pos..end];
@@ -210,32 +232,53 @@ impl HpackCodec {
     }
 
     /// Decode an RFC 7541 header block fragment (handles indexed, incremental, never-indexed,
-    /// without-indexing, dynamic table size updates, and Huffman strings).
+    /// without-indexing, bounded dynamic table size updates, and Huffman strings).
     #[partial]
     pub fn decode(&mut self, buf: &[u8]) -> Option<Vec<HeaderField>> {
         let mut headers = Vec::new();
         let mut pos = 0usize;
+        let mut seen_header = false;
+        let mut list_size = 0usize;
         while pos < buf.len() {
             let b = buf[pos];
             if (b & 0x80) != 0 {
+                seen_header = true;
                 let idx = decode_int(buf, &mut pos, 7)?;
                 let (name, value) = self.lookup_index(idx)?;
-                headers.push(HeaderField { name, value });
+                let field = HeaderField { name, value };
+                list_size = list_size.saturating_add(field.entry_size());
+                if list_size > self.max_header_list_size || headers.len() >= DEFAULT_MAX_HEADER_FIELDS {
+                    return None;
+                }
+                headers.push(field);
             } else if (b & 0xc0) == 0x40 {
+                seen_header = true;
                 let idx = decode_int(buf, &mut pos, 6)?;
                 let name = if idx == 0 { self.decode_string(buf, &mut pos)? } else { self.lookup_index(idx)?.0 };
                 let value = self.decode_string(buf, &mut pos)?;
                 let field = HeaderField { name, value };
+                list_size = list_size.saturating_add(field.entry_size());
+                if list_size > self.max_header_list_size || headers.len() >= DEFAULT_MAX_HEADER_FIELDS {
+                    return None;
+                }
                 self.dyn_table.insert(field.clone());
                 headers.push(field);
             } else if (b & 0xe0) == 0x20 {
+                if seen_header { return None; }
                 let new_sz = decode_int(buf, &mut pos, 5)?;
+                if new_sz > self.max_allowed_table_size { return None; }
                 self.dyn_table.set_max_size(new_sz);
             } else {
+                seen_header = true;
                 let idx = decode_int(buf, &mut pos, 4)?;
                 let name = if idx == 0 { self.decode_string(buf, &mut pos)? } else { self.lookup_index(idx)?.0 };
                 let value = self.decode_string(buf, &mut pos)?;
-                headers.push(HeaderField { name, value });
+                let field = HeaderField { name, value };
+                list_size = list_size.saturating_add(field.entry_size());
+                if list_size > self.max_header_list_size || headers.len() >= DEFAULT_MAX_HEADER_FIELDS {
+                    return None;
+                }
+                headers.push(field);
             }
         }
         Some(headers)

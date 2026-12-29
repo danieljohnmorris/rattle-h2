@@ -3,17 +3,19 @@
 
 //! Buffered multiplexed HTTP/2 client. See the separate model under core/tests.
 
-use crate::server::{H2Error, H2Response, read_header, strip_data_padding, strip_headers_padding_priority, window_increment};
+use crate::server::{H2Error, H2Response, read_header, window_increment};
 use rattle_async_core::traits::{AsyncRead, AsyncWrite, read_exact, write_all};
 use rattle_h2_core::{
     DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE, ERR_NO_ERROR, EV_RECV_DATA,
     EV_RECV_END_STREAM, EV_RECV_HEADERS, EV_SEND_DATA, EV_SEND_END_STREAM, EV_SEND_HEADERS,
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY,
     FRAME_HEADERS, FRAME_PING, FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, FrameHeader,
-    H2_CLIENT_PREFACE, S_IDLE, SETTINGS_ENABLE_PUSH, SETTINGS_INITIAL_WINDOW_SIZE,
-    SETTINGS_MAX_FRAME_SIZE, encode_frame, encode_goaway, encode_ping, encode_rst_stream,
-    encode_settings, encode_settings_ack, encode_window_update, is_valid_max_frame_size,
-    parse_u32_be, stream_step, validate_new_stream_id, window_consume, window_credit,
+    H2_CLIENT_PREFACE, MAX_CONTINUATION_FRAMES, MAX_HEADER_BLOCK_BYTES, S_IDLE,
+    SETTINGS_ENABLE_PUSH, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
+    SETTINGS_MAX_FRAME_SIZE, encode_goaway, encode_ping, encode_rst_stream, encode_settings,
+    encode_settings_ack, encode_window_update, is_valid_max_frame_size, parse_u16_ascii,
+    parse_u32_be, stream_step, strip_data_padding, strip_headers_padding_priority,
+    try_encode_frame, validate_new_stream_id, window_consume, window_credit,
 };
 use rattle_h2_hpack::{DEFAULT_DYNAMIC_TABLE_SIZE, HeaderField, HpackCodec};
 use std::pin::Pin;
@@ -37,20 +39,11 @@ pub struct H2ClientConn<S> {
     conn_recv_window: u32,
     peer_initial_window: u32,
     peer_max_frame_size: u32,
+    peer_max_concurrent_streams: u32,
+    draining: bool,
+    goaway_last_stream_id: Option<u32>,
     last_goaway_error: Option<u32>,
     streams: Vec<ClientStream>,
-}
-
-#[partial] fn parse_u16_ascii(s: &str) -> u16 {
-    let mut v = 0u16;
-    let bs = s.as_bytes();
-    let mut i = 0usize;
-    while i < bs.len() {
-        let b = bs[i];
-        if b >= b'0' && b <= b'9' { v = v.saturating_mul(10).saturating_add((b - b'0') as u16); }
-        i = i.saturating_add(1);
-    }
-    v
 }
 
 impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
@@ -72,6 +65,9 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
             conn_recv_window: DEFAULT_INITIAL_WINDOW,
             peer_initial_window: DEFAULT_INITIAL_WINDOW,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            peer_max_concurrent_streams: 0xffff_ffff,
+            draining: false,
+            goaway_last_stream_id: None,
             last_goaway_error: None,
             streams: Vec::new(),
         })
@@ -97,6 +93,15 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
         extra: &[HeaderField],
         body: &[u8],
     ) -> Result<u32, H2Error> {
+        if self.draining {
+            return Err(H2Error::GoAway(
+                self.goaway_last_stream_id.unwrap_or(0),
+                self.last_goaway_error.unwrap_or(ERR_NO_ERROR),
+            ));
+        }
+        if (self.streams.len() as u32) >= self.peer_max_concurrent_streams {
+            return Err(H2Error::ProtocolError);
+        }
         // The buffered API cannot wait for WINDOW_UPDATE mid-send. Fail before writing HEADERS.
         if body.len() > self.conn_send_window as usize || body.len() > self.peer_initial_window as usize {
             return Err(H2Error::FlowControlError);
@@ -119,8 +124,8 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
         let st1 = stream_step(S_IDLE, EV_SEND_HEADERS);
         let mut state = st1.next_state;
         let hflags = FLAG_END_HEADERS | if body.is_empty() { FLAG_END_STREAM } else { 0 };
-        write_all(self.inner.as_mut(), &encode_frame(FRAME_HEADERS, hflags, next_id, &block))
-            .await.map_err(|_| H2Error::Io)?;
+        let hframe = try_encode_frame(FRAME_HEADERS, hflags, next_id, &block).ok_or(H2Error::FrameSizeError)?;
+        write_all(self.inner.as_mut(), &hframe).await.map_err(|_| H2Error::Io)?;
 
         if !body.is_empty() {
             let chunk_cap = if self.peer_max_frame_size > 0 { self.peer_max_frame_size as usize } else { 16_384 };
@@ -137,8 +142,9 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 if ds.ok == 0 { return Err(H2Error::ProtocolError); }
                 let dflags = if last { FLAG_END_STREAM } else { 0 };
                 if end <= body.len() && off <= end {
-                    write_all(self.inner.as_mut(), &encode_frame(FRAME_DATA, dflags, next_id, &body[off..end]))
-                        .await.map_err(|_| H2Error::Io)?;
+                    let dframe = try_encode_frame(FRAME_DATA, dflags, next_id, &body[off..end])
+                        .ok_or(H2Error::FrameSizeError)?;
+                    write_all(self.inner.as_mut(), &dframe).await.map_err(|_| H2Error::Io)?;
                 }
                 off = end;
             }
@@ -175,7 +181,16 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
     /// Receive the next completed `(stream_id, H2Response)` across any multiplexed open streams.
     #[partial] pub async fn recv_response(&mut self) -> Result<Option<(u32, H2Response)>, H2Error> {
         loop {
-            let Some((hdr, payload)) = self.read_frame().await? else { return Ok(None); };
+            if self.draining && self.streams.is_empty() { return Ok(None); }
+            let Some((hdr, payload)) = self.read_frame().await? else {
+                if self.draining && !self.streams.is_empty() {
+                    return Err(H2Error::GoAway(
+                        self.goaway_last_stream_id.unwrap_or(0),
+                        self.last_goaway_error.unwrap_or(ERR_NO_ERROR),
+                    ));
+                }
+                return Ok(None);
+            };
             if hdr.frame_type == FRAME_SETTINGS {
                 if (hdr.flags & FLAG_ACK) == 0 {
                     let mut off = 0usize;
@@ -183,6 +198,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                         let id = ((payload[off] as u16) << 8) | (payload[off + 1] as u16);
                         let end = off.saturating_add(6);
                         let val = if end <= payload.len() { parse_u32_be(&payload[off + 2..end]).unwrap_or(0) } else { 0 };
+                        if id == SETTINGS_MAX_CONCURRENT_STREAMS { self.peer_max_concurrent_streams = val; }
                         if id == SETTINGS_INITIAL_WINDOW_SIZE {
                             if val > 0x7fff_ffff { return Err(H2Error::FlowControlError); }
                             self.peer_initial_window = val;
@@ -211,22 +227,52 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 continue;
             }
             if hdr.frame_type == FRAME_GOAWAY {
-                if payload.len() >= 8 { self.last_goaway_error = parse_u32_be(&payload[4..8]); }
-                return Ok(None);
+                if payload.len() < 8 { return Err(H2Error::FrameSizeError); }
+                let last_sid = parse_u32_be(&payload[0..4]).unwrap_or(0) & 0x7fff_ffff;
+                let err_code = parse_u32_be(&payload[4..8]).unwrap_or(0);
+                self.draining = true;
+                self.goaway_last_stream_id = Some(last_sid);
+                self.last_goaway_error = Some(err_code);
+                let mut lost = false;
+                let mut si = 0usize;
+                while si < self.streams.len() {
+                    if self.streams[si].id > last_sid || err_code != ERR_NO_ERROR {
+                        self.streams.swap_remove(si);
+                        lost = true;
+                    } else {
+                        si = si.saturating_add(1);
+                    }
+                }
+                if lost { return Err(H2Error::GoAway(last_sid, err_code)); }
+                if self.streams.is_empty() { return Ok(None); }
+                continue;
             }
             if hdr.frame_type == FRAME_RST_STREAM {
+                if hdr.stream_id == 0 { return Err(H2Error::ProtocolError); }
+                if payload.len() != 4 { return Err(H2Error::FrameSizeError); }
+                let code = parse_u32_be(&payload).ok_or(H2Error::FrameSizeError)?;
                 if let Some(idx) = self.find_stream_mut(hdr.stream_id) {
-                    if idx < self.streams.len() { self.streams.swap_remove(idx); }
+                    if idx < self.streams.len() {
+                        self.streams.swap_remove(idx);
+                        return Err(H2Error::StreamReset(hdr.stream_id, code));
+                    }
                 }
                 continue;
             }
+            if hdr.frame_type == FRAME_CONTINUATION { return Err(H2Error::ProtocolError); }
             if hdr.frame_type == FRAME_HEADERS {
                 let Some(frag) = strip_headers_padding_priority(hdr.flags, &payload) else { return Err(H2Error::ProtocolError); };
+                if frag.len() > MAX_HEADER_BLOCK_BYTES { return Err(H2Error::ProtocolError); }
                 let mut hblock = if frag.len() == payload.len() { payload } else { frag.to_vec() };
                 let mut end_h = (hdr.flags & FLAG_END_HEADERS) != 0;
+                let mut cont_frames = 0u32;
                 while !end_h {
                     let Some((chdr, cpay)) = self.read_frame().await? else { return Err(H2Error::ProtocolError); };
                     if chdr.frame_type != FRAME_CONTINUATION || chdr.stream_id != hdr.stream_id { return Err(H2Error::ProtocolError); }
+                    cont_frames = cont_frames.saturating_add(1);
+                    if cont_frames > MAX_CONTINUATION_FRAMES || hblock.len().saturating_add(cpay.len()) > MAX_HEADER_BLOCK_BYTES {
+                        return Err(H2Error::ProtocolError);
+                    }
                     hblock.extend_from_slice(&cpay);
                     end_h = (chdr.flags & FLAG_END_HEADERS) != 0;
                 }

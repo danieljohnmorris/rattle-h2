@@ -7,6 +7,7 @@
 
 pub mod frame;
 pub mod fsm;
+pub mod ws_util;
 
 pub use frame::{
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
@@ -14,18 +15,25 @@ pub use frame::{
     FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, FrameHeader, H2_CLIENT_PREFACE,
     SETTINGS_ENABLE_PUSH, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_INITIAL_WINDOW_SIZE,
     SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_MAX_FRAME_SIZE, WS_OP_BINARY, WS_OP_CLOSE,
-    WS_OP_CONT, WS_OP_PING, WS_OP_PONG, WS_OP_TEXT, WsFrame, decode_ws_frame, encode_frame,
-    encode_goaway, encode_ping, encode_rst_stream, encode_settings, encode_settings_ack,
-    encode_window_update, encode_ws_frame, is_valid_max_frame_size, parse_u32_be,
+    WS_OP_CONT, WS_OP_PING, WS_OP_PONG, WS_OP_TEXT, WsDecodeResult, WsFrame, decode_ws_frame,
+    decode_ws_frame_status, encode_frame, encode_goaway, encode_ping, encode_rst_stream,
+    encode_settings, encode_settings_ack, encode_window_update, encode_ws_frame,
+    is_valid_max_frame_size, parse_u16_ascii, parse_u32_be, strip_data_padding,
+    strip_headers_padding_priority, try_encode_frame, usize_to_string,
 };
 pub use fsm::{
-    DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE, DEFAULT_RAPID_RESET_LIMIT, ERR_CANCEL,
-    ERR_ENHANCE_YOUR_CALM, ERR_FLOW_CONTROL_ERROR, ERR_FRAME_SIZE_ERROR, ERR_INTERNAL_ERROR,
-    ERR_NO_ERROR, ERR_PROTOCOL_ERROR, ERR_STREAM_CLOSED, EV_RECV_DATA, EV_RECV_END_STREAM,
-    EV_RECV_HEADERS, EV_RECV_RST, EV_SEND_DATA, EV_SEND_END_STREAM, EV_SEND_HEADERS, EV_SEND_RST,
-    HpackTableStep, MAX_ALLOWED_FRAME_SIZE, MAX_STREAM_ID, MAX_WINDOW_SIZE, ResetBudgetStep,
-    S_CLOSED, S_HALF_CLOSED_LOCAL, S_HALF_CLOSED_REMOTE, S_IDLE, S_OPEN, S_RESERVED_LOCAL,
-    S_RESERVED_REMOTE, StreamIdStep, StreamStep, WS_MAX_CONTROL_PAYLOAD, WindowStep,
-    hpack_table_account, rapid_reset_step, stream_step, validate_new_stream_id, window_consume,
-    window_credit, ws_validate_frame,
+    DEFAULT_INITIAL_WINDOW, DEFAULT_MAX_FRAME_SIZE, DEFAULT_MAX_REQUEST_BODY_BYTES,
+    DEFAULT_RAPID_RESET_LIMIT, ERR_CANCEL, ERR_ENHANCE_YOUR_CALM, ERR_FLOW_CONTROL_ERROR,
+    ERR_FRAME_SIZE_ERROR, ERR_INTERNAL_ERROR, ERR_NO_ERROR, ERR_PROTOCOL_ERROR,
+    ERR_REFUSED_STREAM, ERR_STREAM_CLOSED, EV_RECV_DATA, EV_RECV_END_STREAM, EV_RECV_HEADERS,
+    EV_RECV_RST, EV_SEND_DATA, EV_SEND_END_STREAM, EV_SEND_HEADERS, EV_SEND_RST, HpackTableStep,
+    MAX_ALLOWED_FRAME_SIZE, MAX_CONTINUATION_FRAMES, MAX_HEADER_BLOCK_BYTES, MAX_STREAM_ID,
+    MAX_WINDOW_SIZE, MAX_WS_MESSAGE_BYTES, ResetBudgetStep, S_CLOSED, S_HALF_CLOSED_LOCAL,
+    S_HALF_CLOSED_REMOTE, S_IDLE, S_OPEN, S_RESERVED_LOCAL, S_RESERVED_REMOTE, StreamIdStep,
+    StreamStep, WS_MAX_CONTROL_PAYLOAD, WindowStep, hpack_table_account, rapid_reset_step,
+    stream_step, validate_new_stream_id, window_consume, window_credit, ws_validate_frame,
+};
+pub use ws_util::{
+    base64_encode, extract_header_value, find_header_end, is_invalid_http_token, sha1,
+    trim_ascii_ws, ws_accept_key,
 };

@@ -1,0 +1,258 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adversarial security & silent-bug regression tests for `rattle-h2`.
+
+mod tape;
+
+use crate::tape::peer;
+use rattle_async::Runtime;
+use rattle_h2::core::{
+    ERR_CANCEL, ERR_ENHANCE_YOUR_CALM, ERR_NO_ERROR, FLAG_END_HEADERS, FLAG_END_STREAM,
+    FRAME_CONTINUATION, FRAME_DATA, FRAME_HEADERS, H2_CLIENT_PREFACE,
+    SETTINGS_MAX_CONCURRENT_STREAMS, WS_OP_CONT, WS_OP_PING, WS_OP_TEXT, WsDecodeResult,
+    decode_ws_frame_status, encode_frame, encode_goaway, encode_rst_stream, encode_settings,
+    encode_ws_frame, try_encode_frame,
+};
+use rattle_h2::hpack::{HeaderField, HpackCodec, encode_int};
+use rattle_h2::{H2ClientConn, H2Error, H2ServerConfig, H2ServerConn, WebSocketStream, WsMessage};
+use std::io;
+
+#[partial]
+fn test_hpack_bounds_and_bomb() -> bool {
+    // 1. Dynamic table resize (0x20) exceeding negotiated max_allowed_table_size (4096) -> None
+    let mut dec = HpackCodec::new(4096);
+    let mut bad_resize = Vec::new();
+    encode_int(&mut bad_resize, 0x20, 5, 4097);
+    if dec.decode(&bad_resize).is_some() { return false; }
+
+    // 2. Dynamic table resize (0x20) after a header field -> None (RFC 7541 §4.2)
+    let mut late_resize = vec![0x82u8]; // :method: GET
+    encode_int(&mut late_resize, 0x20, 5, 128);
+    if dec.decode(&late_resize).is_some() { return false; }
+
+    // 3. Valid dynamic table resize (<= 4096) at start of block -> Some
+    let mut ok_resize = Vec::new();
+    encode_int(&mut ok_resize, 0x20, 5, 4096);
+    ok_resize.push(0x82);
+    let Some(hdrs) = dec.decode(&ok_resize) else { return false; };
+    if hdrs.len() != 1 { return false; }
+
+    // 4. HPACK bomb: index a ~3500-byte header once, then repeat index 62 twenty times (> 65536 B)
+    let mut dec2 = HpackCodec::new(4096);
+    let mut bomb = Vec::new();
+    bomb.push(0x40); // incremental indexing, new name
+    encode_int(&mut bomb, 0x00, 7, 1);
+    bomb.push(b'a');
+    encode_int(&mut bomb, 0x00, 7, 3500);
+    let mut k = 0usize;
+    while k < 3500 { bomb.push(b'x'); k = k.saturating_add(1); }
+    let mut r = 0usize;
+    while r < 20 { bomb.push(0x80 | 62); r = r.saturating_add(1); }
+    if dec2.decode(&bomb).is_some() { return false; }
+
+    true
+}
+
+#[partial]
+fn test_24bit_frame_length_cap() -> bool {
+    let oversized = vec![0u8; 16_777_216]; // 0x0100_0000 -> would wrap to 0 in 24-bit!
+    if try_encode_frame(FRAME_DATA, 0, 1, &oversized).is_some() { return false; }
+    try_encode_frame(FRAME_DATA, 0, 1, b"ok").is_some()
+}
+
+#[partial] #[unconfined]
+async fn test_server_limits_and_trailers() -> bool {
+    // 1. MAX_CONCURRENT_STREAMS enforced on server
+    let mut inp = H2_CLIENT_PREFACE.to_vec();
+    inp.extend_from_slice(&encode_settings(&[]));
+    inp.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
+    inp.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 3, &[0x83, 0x86, 0x84]));
+    inp.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 5, &[0x83, 0x86, 0x84]));
+    let (io, out) = peer(inp);
+    let mut cfg = H2ServerConfig::default_config();
+    cfg.max_concurrent_streams = 2;
+    let Ok(mut srv) = H2ServerConn::accept(io, cfg).await else { return false; };
+    out.lock().bytes.clear();
+    if !matches!(srv.next_request().await, Err(H2Error::ProtocolError)) { return false; }
+    if !out.lock().bytes.ends_with(&encode_goaway(3, ERR_ENHANCE_YOUR_CALM)) { return false; }
+
+    // 2. CONTINUATION flood (CVE-2024-27316): > 8 CONTINUATION frames rejected
+    let mut inp2 = H2_CLIENT_PREFACE.to_vec();
+    inp2.extend_from_slice(&encode_settings(&[]));
+    inp2.extend_from_slice(&encode_frame(FRAME_HEADERS, 0, 1, &[0x82]));
+    let mut c = 0u32;
+    while c < 9 {
+        inp2.extend_from_slice(&encode_frame(FRAME_CONTINUATION, 0, 1, &[]));
+        c = c.saturating_add(1);
+    }
+    let (io2, _) = peer(inp2);
+    let Ok(mut srv2) = H2ServerConn::accept(io2, H2ServerConfig::default_config()).await else { return false; };
+    if !matches!(srv2.next_request().await, Err(H2Error::ProtocolError)) { return false; }
+
+    // 3. Unbounded request body buffering cap
+    let mut inp3 = H2_CLIENT_PREFACE.to_vec();
+    inp3.extend_from_slice(&encode_settings(&[]));
+    inp3.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
+    inp3.extend_from_slice(&encode_frame(FRAME_DATA, FLAG_END_STREAM, 1, &[b'a'; 20]));
+    let (io3, _) = peer(inp3);
+    let mut cfg3 = H2ServerConfig::default_config();
+    cfg3.max_request_body_bytes = 16;
+    let Ok(mut srv3) = H2ServerConn::accept(io3, cfg3).await else { return false; };
+    if !matches!(srv3.next_request().await, Err(H2Error::BodyTooLarge)) { return false; }
+
+    // 4. Valid request trailers accepted!
+    let mut enc = HpackCodec::new(4096);
+    let tblock = enc.encode(&[HeaderField::new("x-checksum", "sha256-ok")]);
+    let mut inp4 = H2_CLIENT_PREFACE.to_vec();
+    inp4.extend_from_slice(&encode_settings(&[]));
+    inp4.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
+    inp4.extend_from_slice(&encode_frame(FRAME_DATA, 0, 1, b"payload"));
+    inp4.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &tblock));
+    let (io4, _) = peer(inp4);
+    let Ok(mut srv4) = H2ServerConn::accept(io4, H2ServerConfig::default_config()).await else { return false; };
+    let Ok(Some(req)) = srv4.next_request().await else { return false; };
+    if req.body.as_slice() != b"payload" { return false; }
+    if req.headers.len() != 1 || req.headers[0].name != "x-checksum" || req.headers[0].value != "sha256-ok" {
+        return false;
+    }
+
+    // 5. Trailers without END_STREAM rejected
+    let mut inp5 = H2_CLIENT_PREFACE.to_vec();
+    inp5.extend_from_slice(&encode_settings(&[]));
+    inp5.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &[0x83, 0x86, 0x84]));
+    inp5.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, &tblock));
+    let (io5, _) = peer(inp5);
+    let Ok(mut srv5) = H2ServerConn::accept(io5, H2ServerConfig::default_config()).await else { return false; };
+    if !matches!(srv5.next_request().await, Err(H2Error::ProtocolError)) { return false; }
+
+    true
+}
+
+#[partial] #[unconfined]
+async fn test_client_rst_goaway_and_max_streams() -> bool {
+    // 1. RST_STREAM on pending stream surfaces Err(StreamReset(1, ERR_CANCEL))
+    let (io1, _) = peer(encode_rst_stream(1, ERR_CANCEL));
+    let Ok(mut c1) = H2ClientConn::connect(io1).await else { return false; };
+    if c1.send_request("GET", "/", "http", "a", &[], &[]).await != Ok(1) { return false; }
+    if !matches!(c1.recv_response().await, Err(H2Error::StreamReset(1, ERR_CANCEL))) { return false; }
+
+    // 2. GOAWAY(last_stream_id=1) while stream 3 is pending surfaces Err(GoAway(1, 0))
+    //    and rejects subsequent send_request() calls!
+    let mut inp2 = encode_goaway(1, ERR_NO_ERROR);
+    inp2.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x88]));
+    let (io2, _) = peer(inp2);
+    let Ok(mut c2) = H2ClientConn::connect(io2).await else { return false; };
+    if c2.send_request("GET", "/1", "http", "a", &[], &[]).await != Ok(1) { return false; }
+    if c2.send_request("GET", "/3", "http", "a", &[], &[]).await != Ok(3) { return false; }
+    if !matches!(c2.recv_response().await, Err(H2Error::GoAway(1, ERR_NO_ERROR))) { return false; }
+    // Stream 1 (<= last_stream_id) still drains cleanly!
+    let Ok(Some((1, resp))) = c2.recv_response().await else { return false; };
+    if resp.status != 200 { return false; }
+    // New request after GOAWAY rejected
+    if c2.send_request("GET", "/5", "http", "a", &[], &[]).await != Err(H2Error::GoAway(1, ERR_NO_ERROR)) {
+        return false;
+    }
+
+    // 3. Client enforces peer SETTINGS_MAX_CONCURRENT_STREAMS
+    let mut inp3 = encode_settings(&[(SETTINGS_MAX_CONCURRENT_STREAMS, 1)]);
+    inp3.extend_from_slice(&encode_frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &[0x88]));
+    let (io3, _) = peer(inp3);
+    let Ok(mut c3) = H2ClientConn::connect(io3).await else { return false; };
+    if c3.send_request("GET", "/1", "http", "a", &[], &[]).await != Ok(1) { return false; }
+    let Ok(Some((1, _))) = c3.recv_response().await else { return false; };
+    // Now peer_max_concurrent_streams == 1: opening 1 stream works, opening a 2nd concurrent fails!
+    if c3.send_request("GET", "/3", "http", "a", &[], &[]).await != Ok(3) { return false; }
+    if c3.send_request("GET", "/5", "http", "a", &[], &[]).await != Err(H2Error::ProtocolError) { return false; }
+
+    true
+}
+
+#[partial] #[unconfined]
+async fn test_websocket_security_and_fragmentation() -> bool {
+    // 1. decode_ws_frame_status distinguishes Incomplete vs Invalid
+    if decode_ws_frame_status(&[0x81], true) != WsDecodeResult::Incomplete { return false; }
+    // Unmasked client->server frame is Invalid (not Incomplete!)
+    if decode_ws_frame_status(&[0x81, 0x02, b'h', b'i'], true) != WsDecodeResult::Invalid { return false; }
+    // RSV1 bit set is Invalid
+    if decode_ws_frame_status(&[0xc1, 0x00], false) != WsDecodeResult::Invalid { return false; }
+    // Reserved opcode 0x3 is Invalid
+    if decode_ws_frame_status(&[0x83, 0x00], false) != WsDecodeResult::Invalid { return false; }
+
+    // 2. CRLF injection in WebSocketStream::connect() rejected with InvalidInput and 0 bytes written
+    let (io_crlf, out_crlf) = peer(Vec::new());
+    let res1 = WebSocketStream::connect(io_crlf, "evil.com\r\nX-Injected: 1", "/ws").await;
+    if res1.is_ok() || !out_crlf.lock().bytes.is_empty() { return false; }
+    let (io_crlf2, out_crlf2) = peer(Vec::new());
+    let res2 = WebSocketStream::connect(io_crlf2, "localhost", "/ws HTTP/1.1\r\nX-Evil: 1").await;
+    if res2.is_ok() || !out_crlf2.lock().bytes.is_empty() { return false; }
+
+    // 3. Invalid frame on server WebSocketStream returns InvalidData immediately (no OOM loop)
+    let mut bad_ws_req = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
+    // Append an unmasked client frame (illegal on server side!)
+    bad_ws_req.extend_from_slice(&[0x81, 0x05, b'h', b'e', b'l', b'l', b'o']);
+    let (io_bad, _) = peer(bad_ws_req);
+    let Ok(mut ws_bad) = WebSocketStream::accept(io_bad).await else { return false; };
+    match ws_bad.recv_message().await {
+        Err(e) => { if e.kind() != io::ErrorKind::InvalidData { return false; } }
+        Ok(_) => { return false; }
+    }
+
+    // 4. Fragmented UTF-8 text message with interleaved PING and split multi-byte UTF-8 ("café")
+    let mut frag_req = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".to_vec();
+    let mask = Some([0x12, 0x34, 0x56, 0x78]);
+    let Some(f1) = encode_ws_frame(WS_OP_TEXT, false, b"caf\xc3", mask) else { return false; };
+    let Some(fp) = encode_ws_frame(WS_OP_PING, true, b"mid", mask) else { return false; };
+    let Some(f2) = encode_ws_frame(WS_OP_CONT, true, b"\xa9!", mask) else { return false; };
+    frag_req.extend_from_slice(&f1);
+    frag_req.extend_from_slice(&fp);
+    frag_req.extend_from_slice(&f2);
+    let (io_frag, _) = peer(frag_req);
+    let Ok(mut ws_frag) = WebSocketStream::accept(io_frag).await else { return false; };
+    let Ok(WsMessage::Ping(p)) = ws_frag.recv_message().await else { return false; };
+    if p.as_slice() != b"mid" { return false; }
+    let Ok(WsMessage::Text(txt)) = ws_frag.recv_message().await else { return false; };
+    if txt.as_bytes() != b"caf\xc3\xa9!" { return false; }
+
+    true
+}
+
+#[partial] #[unconfined]
+fn main() -> u8 {
+    if !test_hpack_bounds_and_bomb() {
+        println!("FAIL: test_hpack_bounds_and_bomb");
+        return 1;
+    }
+    println!("PASS: test_hpack_bounds_and_bomb");
+
+    if !test_24bit_frame_length_cap() {
+        println!("FAIL: test_24bit_frame_length_cap");
+        return 1;
+    }
+    println!("PASS: test_24bit_frame_length_cap");
+
+    let Ok(rt) = Runtime::new_current_thread() else { return 1; };
+    let ok = rt.block_on_with(|_h| async move {
+        if !test_server_limits_and_trailers().await {
+            println!("FAIL: test_server_limits_and_trailers");
+            return false;
+        }
+        println!("PASS: test_server_limits_and_trailers");
+
+        if !test_client_rst_goaway_and_max_streams().await {
+            println!("FAIL: test_client_rst_goaway_and_max_streams");
+            return false;
+        }
+        println!("PASS: test_client_rst_goaway_and_max_streams");
+
+        if !test_websocket_security_and_fragmentation().await {
+            println!("FAIL: test_websocket_security_and_fragmentation");
+            return false;
+        }
+        println!("PASS: test_websocket_security_and_fragmentation");
+        true
+    });
+    if !ok { return 1; }
+    println!("ALL rattle-h2 security regression tests PASSED!");
+    0
+}
