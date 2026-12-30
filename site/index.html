@@ -26,15 +26,44 @@
 <li><span class="ledger-key">Transport</span><span class="ledger-val"><code>AsyncRead + AsyncWrite + Drop</code> over TCP, TLS or a simulated stream.</span></li>
 <li><span class="ledger-key">Header compression</span><span class="ledger-val"><code>rattle_h2_hpack</code> decodes Huffman strings without a networking runtime.</span></li>
 <li><span class="ledger-key">Framing</span><span class="ledger-val"><code>rattle_h2_core</code> has no seed dependencies.</span></li></ul></div></section>
-<div class="container"><h2>Which version?</h2><p>The <a href="https://maraca.dev/api/v1/seeds/rattle_h2">Maraca 0.1.0 archive</a> predates the source tree's response trailers, updated dependencies and WebSocket randomness changes. Use source for networking examples. Do not use the old WebSocket client on untrusted networks.</p>
+<div class="container"><h2>Which version?</h2><p>All three crates (<a href="https://maraca.dev/#/seeds/rattle_h2_core"><code>rattle_h2_core</code></a>, <a href="https://maraca.dev/#/seeds/rattle_h2_hpack"><code>rattle_h2_hpack</code></a>, and <a href="https://maraca.dev/#/seeds/rattle_h2"><code>rattle_h2</code></a>) are published at <code>v0.2.0</code> on <a href="https://maraca.dev">maraca.dev</a> with response trailers, updated <code>rattle_async ^0.8</code> dependencies, and OS-random WebSocket masking.</p>
 <h2>Where it fits</h2><p>Use a web framework if you need routing. Choose a streaming protocol implementation for large bodies or gRPC. This library buffers complete messages, combines response trailers with headers and does not drain outstanding streams automatically. WebSocket uses HTTP/1.1 Upgrade, not HTTP/2 extended CONNECT.</p></div>
 </main>
-<footer class="site-footer"><div class="footer-inner">
-  <div>rattle-h2 · Apache-2.0 · Community project</div>
-  <div class="footer-stack">
-    <a href="https://github.com/danieljohnmorris/rattle-async">rattle-async</a>
-    <a href="https://github.com/danieljohnmorris/rattle-tls">rattle-tls</a>
-  </div>
-</div></footer>
+  <footer class="site-footer">
+    <div class="footer-grid">
+      <div>
+        <a class="footer-brand" href="index.html"><span>rattle-h2</span></a>
+        <p class="footer-tagline">HTTP/2 client, server, HPACK, and RFC 6455 WebSockets. Pure Rattle, zero C, AnTT-proved.</p>
+        <a class="footer-author" href="https://x.com/danielmorris" target="_blank" rel="noopener noreferrer">@danielmorris</a>
+      </div>
+      <div>
+        <div class="footer-heading">Rattle Libraries</div>
+        <div class="footer-lib-grid">
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-async/">rattle-async</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-tls/">rattle-tls</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-pg/">rattle-pg</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-migrate/">rattle-migrate</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-jobs/">rattle-jobs</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-probe/">rattle-probe</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-prop/">rattle-prop</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-cli/">rattle-cli</a>
+          <a class="footer-link active" href="https://danieljohnmorris.github.io/rattle-h2/">rattle-h2</a>
+          <a class="footer-link" href="https://danieljohnmorris.github.io/rattle-web/">rattle-web</a>
+        </div>
+      </div>
+      <div>
+        <div class="footer-heading">Ecosystem</div>
+        <div class="footer-col-list">
+          <a class="footer-link" href="https://maraca.dev">maraca.dev</a>
+          <a class="footer-link" href="https://rattle-lang.org">rattle-lang.org</a>
+          <a class="footer-link" href="https://github.com/danieljohnmorris/rattle-h2">GitHub</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>Apache-2.0 License &middot; Part of the Rattle Verified Stack</span>
+      <a href="https://github.com/danieljohnmorris/rattle-h2">github.com/danieljohnmorris/rattle-h2</a>
+    </div>
+  </footer>
 </body>
 </html>
