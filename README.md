@@ -1,5 +1,16 @@
 # rattle-h2
 
+[![CI](https://github.com/danieljohnmorris/rattle-h2/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/rattle-h2/actions/workflows/ci.yml)
+[![rattle_h2_core proof](https://maraca.dev/badge/rattle_h2_core.svg)](https://maraca.dev/#/seeds/rattle_h2_core)
+[![rattle_h2_core score](https://maraca.dev/badge/rattle_h2_core.svg?metric=score)](https://maraca.dev/#/seeds/rattle_h2_core)
+[![rattle_h2 proof](https://maraca.dev/badge/rattle_h2.svg)](https://maraca.dev/#/seeds/rattle_h2)
+[![rattle_h2 score](https://maraca.dev/badge/rattle_h2.svg?metric=score)](https://maraca.dev/#/seeds/rattle_h2)
+[![Docs](https://img.shields.io/badge/docs-rattle--h2-0f766e)](https://danieljohnmorris.github.io/rattle-h2/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-555)](LICENSE)
+
+- **Documentation:** [danieljohnmorris.github.io/rattle-h2](https://danieljohnmorris.github.io/rattle-h2/)
+- **Registry (`v0.2.0`):** `maraca add rattle_h2` (also `rattle_h2_core`, `rattle_h2_hpack`)
+
 Use an existing asynchronous byte stream to send or serve HTTP/2 requests in Rattle. You supply the transport and executor. This library handles framing, stream IDs, HPACK and buffered messages, not routing, middleware or connection pooling. It is a community project, not an official Rattle distribution.
 
 `H2ClientConn<S>` and `H2ServerConn<S>` require `S: AsyncRead + AsyncWrite + Drop` from [rattle_async_core](https://github.com/danieljohnmorris/rattle-async/tree/v0.8.0/crates/core). TCP, deterministic simulated streams and [rattle-tls](https://github.com/danieljohnmorris/rattle-tls) are examples. No dependency on a specific executor or on TLS in the protocol crate. These are Rattle traits, not Rust's Tokio traits.
