@@ -15,3 +15,6 @@ rattle = "0.1.0"
 rattle_async_core = "^0.8.0"
 rattle_h2_core = "^0.2.0"
 rattle_h2_hpack = "^0.2.0"
+
+[policy]
+level = "proved"

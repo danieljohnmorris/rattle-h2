@@ -99,7 +99,7 @@ impl<S: AsyncRead + AsyncWrite + Drop> H2ClientConn<S> {
                 self.last_goaway_error.unwrap_or(ERR_NO_ERROR),
             ));
         }
-        if (self.streams.len() as u32) >= self.peer_max_concurrent_streams {
+        if self.streams.len() >= (self.peer_max_concurrent_streams as usize) {
             return Err(H2Error::ProtocolError);
         }
         // The buffered API cannot wait for WINDOW_UPDATE mid-send. Fail before writing HEADERS.

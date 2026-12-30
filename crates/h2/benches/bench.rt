@@ -1,0 +1,23 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_h2::{H2Response, H2ServerConfig, is_valid_http_status};
+use std::time::Instant;
+
+#[partial]
+fn main() {
+    let n: u64 = 200_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let cfg = H2ServerConfig::default_config();
+        let ok = is_valid_http_status((100 + (i % 500)) as u16);
+        assert!(ok);
+        let r = H2Response::new(200, Vec::new(), Vec::new());
+        acc = acc.wrapping_add(cfg.max_frame_size as u64 ^ r.status as u64);
+        i += 1;
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH h2_config_and_status_check {}", if ns == 0 { 1 } else { ns });
+    if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
+}

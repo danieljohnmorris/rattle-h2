@@ -1,0 +1,25 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_h2_core::{rapid_reset_step, validate_new_stream_id, window_consume, window_credit};
+use std::time::Instant;
+
+#[partial]
+fn main() {
+    let n: u64 = 200_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let w = window_consume(65_535, ((i % 1024) + 1) as u32);
+        let w2 = window_credit(w.next_window, 500);
+        let id = validate_new_stream_id(1, 3, 1);
+        let rr = rapid_reset_step((i % 64) as u32, 64);
+        assert_eq!(w.ok, 1);
+        assert_eq!(id.ok, 1);
+        acc = acc.wrapping_add(w2.next_window as u64 ^ rr.next_resets as u64);
+        i += 1;
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH h2_core_fsm_and_flow_control {}", if ns == 0 { 1 } else { ns });
+    if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
+}

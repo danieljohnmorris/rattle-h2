@@ -13,3 +13,6 @@ rattle = "0.1.0"
 
 [dependencies]
 rattle_h2_core = "^0.2.0"
+
+[policy]
+level = "proved"

@@ -23,11 +23,15 @@ pub struct HeaderField {
 }
 
 impl HeaderField {
-    pub fn new(name: &str, value: &str) -> HeaderField {
+    #[total]
+    pub fn new(name: &str, value: &str) -> HeaderField
+        ensures exact { (result.name ≡ name.now) × (result.value ≡ value.now) }
+    {
         HeaderField { name: String::from(name), value: String::from(value) }
     }
 
     /// RFC 7541 §4.1 entry size: name octets + value octets + 32 overhead bytes.
+    #[total]
     pub fn entry_size(&self) -> usize {
         self.name.len().saturating_add(self.value.len()).saturating_add(32)
     }
@@ -41,12 +45,22 @@ pub struct DynamicTable {
 }
 
 impl DynamicTable {
+    #[total]
     pub fn new(max_size: usize) -> DynamicTable {
         DynamicTable { entries: VecDeque::new(), size: 0, max_size }
     }
 
-    pub fn size(&self) -> usize { self.size }
-    pub fn max_size(&self) -> usize { self.max_size }
+    #[total]
+    pub fn size(&self) -> usize
+        ensures exact { result ≡ self.now.size }
+    { self.size }
+
+    #[total]
+    pub fn max_size(&self) -> usize
+        ensures exact { result ≡ self.now.max_size }
+    { self.max_size }
+
+    #[total]
     pub fn len(&self) -> usize { self.entries.len() }
 
     #[partial]
@@ -283,4 +297,59 @@ impl HpackCodec {
         }
         Some(headers)
     }
+}
+
+/// Validate RFC 7541 §5.1 integer prefix bit-width (`1..=8`).
+#[total]
+pub fn is_valid_prefix_bits(prefix_bits: u8) -> bool
+    ensures exact { result ≡ (ltb 0 prefix_bits && ltb prefix_bits 9) }
+{
+    prefix_bits >= 1 && prefix_bits <= 8
+}
+
+#[test]
+fn test_hpack_header_field_entry_size() {
+    let f = HeaderField::new("content-type", "text/plain");
+    assert_eq!(f.entry_size(), 12 + 10 + 32);
+    assert!(is_valid_prefix_bits(5));
+    assert!(!is_valid_prefix_bits(0));
+    assert!(!is_valid_prefix_bits(9));
+}
+
+#[test]
+fn test_hpack_dynamic_table_eviction() {
+    let mut dt = DynamicTable::new(100);
+    assert_eq!(dt.size(), 0);
+    assert_eq!(dt.max_size(), 100);
+    dt.insert(HeaderField::new("a", "b"));
+    assert_eq!(dt.len(), 1);
+    dt.insert(HeaderField::new("x", "0123456789012345678901234567890123456789012345678901234567890123456789"));
+    assert_eq!(dt.len(), 0);
+    assert_eq!(dt.size(), 0);
+}
+
+#[test]
+fn test_hpack_encode_decode_roundtrip() {
+    let mut enc = HpackCodec::new(4096);
+    let mut dec = HpackCodec::new(4096);
+    let hdrs = vec![HeaderField::new(":method", "GET"), HeaderField::new(":path", "/ok")];
+    let block = enc.encode(&hdrs);
+    let out = dec.decode(&block).unwrap();
+    assert_eq!(out, hdrs);
+}
+
+#[test]
+fn test_hpack_int_roundtrip() {
+    let mut buf = Vec::new();
+    encode_int(&mut buf, 0x80, 7, 1337);
+    let mut pos = 0usize;
+    assert_eq!(decode_int(&buf, &mut pos, 7), Some(1337));
+}
+
+#[test]
+fn test_hpack_rejects_oversized_table_update() {
+    let mut dec = HpackCodec::new(64);
+    let mut block = Vec::new();
+    encode_int(&mut block, 0x20, 5, 4096);
+    assert!(dec.decode(&block).is_none());
 }

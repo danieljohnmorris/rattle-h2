@@ -15,3 +15,14 @@ pub use rattle_h2_core as core;
 pub use rattle_h2_hpack as hpack;
 pub use server::{H2Error, H2Request, H2Response, H2ServerConfig, H2ServerConn};
 pub use ws::{WebSocketStream, WsMessage, base64_encode, sha1, ws_accept_key};
+
+#[total]
+pub fn is_valid_http_status(status: u16) -> bool
+    ensures exact { result ≡ (ltb 99 status && ltb status 600) }
+{ status >= 100 && status <= 599 }
+
+#[test] fn test_h2_default_config() { let c = H2ServerConfig::default_config(); assert_eq!(c.max_concurrent_streams, 128); assert_eq!(c.rapid_reset_limit, 64); }
+#[test] fn test_h2_response_ok_text() { let r = H2Response::ok_text("hi"); assert_eq!(r.status, 200); assert_eq!(r.body, b"hi"); }
+#[test] fn test_h2_response_new() { let r = H2Response::new(204, Vec::new(), Vec::new()); assert_eq!(r.status, 204); }
+#[test] fn test_h2_status_bounds() { assert!(is_valid_http_status(200)); assert!(!is_valid_http_status(99)); assert!(!is_valid_http_status(600)); }
+#[test] fn test_h2_ws_accept_key() { assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="); }

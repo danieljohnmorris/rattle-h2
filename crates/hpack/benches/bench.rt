@@ -1,0 +1,22 @@
+// Copyright 2026 Daniel Morris
+// SPDX-License-Identifier: Apache-2.0
+use rattle_h2_hpack::{HeaderField, is_valid_prefix_bits};
+use std::time::Instant;
+
+#[partial]
+fn main() {
+    let n: u64 = 100_000;
+    let mut acc: u64 = 0;
+    let t0 = Instant::now();
+    let mut i: u64 = 0;
+    while i < n {
+        let f = HeaderField::new(":path", "/api/v1/health");
+        let ok = is_valid_prefix_bits(((i % 8) + 1) as u8);
+        assert!(ok);
+        acc = acc.wrapping_add(f.name.len() as u64 ^ f.value.len() as u64);
+        i += 1;
+    }
+    let ns = (t0.elapsed().as_nanos() as u64) / n;
+    println!("BENCH hpack_header_and_prefix_bits {}", if ns == 0 { 1 } else { ns });
+    if acc == 0xdead_beef_cafe_babe { println!("{}", acc); }
+}

@@ -37,3 +37,41 @@ pub use ws_util::{
     base64_encode, extract_header_value, find_header_end, is_invalid_http_token, sha1,
     trim_ascii_ws, ws_accept_key,
 };
+
+#[test]
+fn test_h2_core_stream_fsm_and_ids() {
+    let s1 = stream_step(S_IDLE, EV_SEND_HEADERS);
+    assert_eq!(s1, StreamStep { next_state: S_OPEN, ok: 1 });
+    assert_eq!(stream_step(S_CLOSED, EV_RECV_HEADERS).ok, 0);
+    assert_eq!(validate_new_stream_id(0, 1, 1), StreamIdStep { last_id: 1, ok: 1 });
+    assert_eq!(validate_new_stream_id(1, 2, 1).ok, 0);
+}
+
+#[test]
+fn test_h2_core_flow_control_and_rapid_reset() {
+    assert_eq!(window_consume(65_535, 1000), WindowStep { next_window: 64_535, ok: 1 });
+    assert_eq!(window_consume(100, 101).ok, 0);
+    assert_eq!(window_credit(100, 0).ok, 0);
+    assert_eq!(window_credit(MAX_WINDOW_SIZE, 1).ok, 0);
+    assert_eq!(rapid_reset_step(64, 64), ResetBudgetStep { next_resets: 64, goaway: 1, ok: 0 });
+}
+
+#[test]
+fn test_h2_core_frame_header_roundtrip() {
+    let h = FrameHeader { length: 16_384, frame_type: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 7 };
+    let enc = h.encode();
+    assert_eq!(FrameHeader::decode(&enc), h);
+}
+
+#[test]
+fn test_h2_core_ws_accept_key_rfc6455() {
+    assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert_eq!(ws_validate_frame(WS_OP_PING, 1, 125, 1, 1), 1);
+    assert_eq!(ws_validate_frame(WS_OP_PING, 1, 126, 1, 1), 0);
+}
+
+#[test]
+fn test_h2_core_hpack_table_accounting() {
+    assert_eq!(hpack_table_account(100, 50, 4096), HpackTableStep { next_size: 150, evicted_all: 0 });
+    assert_eq!(hpack_table_account(100, 5000, 4096), HpackTableStep { next_size: 0, evicted_all: 1 });
+}
